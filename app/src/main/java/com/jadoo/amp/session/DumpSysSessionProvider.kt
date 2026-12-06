@@ -56,7 +56,7 @@ class DumpSysSessionProvider : AudioSessionProvider {
                     // e.g. "state=PlaybackState {state=PLAYING(3), position=..."
                     val state = Regex("""\{state=\w+\((\d+)\)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
                     val pkg = currentPackage
-                    if (state == 3 && pkg != null && pkg != "com.jadoo.amp") {
+                    if (state == 3 && pkg != null && !pkg.startsWith("com.jadoo.amp")) {
                         return SessionInfo(0, pkg)
                     }
                     currentPackage = null
@@ -84,7 +84,7 @@ class DumpSysSessionProvider : AudioSessionProvider {
             val match = rowRegex.find(line) ?: continue
             val sessionId = match.groupValues[1].toIntOrNull() ?: continue
             val pkg = match.groupValues[2]
-            if (sessionId <= 0 || pkg == "com.jadoo.amp") continue
+            if (sessionId <= 0 || pkg.startsWith("com.jadoo.amp")) continue
             return SessionInfo(sessionId, pkg)
         }
         return null
