@@ -18,6 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # gradle.properties pins org.gradle.java.home to a Windows path. Gradle
+      # reads it as soon as it starts (even for provisioning), so drop it from
+      # the CI copy only. The committed file is not touched.
+      - name: Drop the Windows JDK path from the CI copy of gradle.properties
+        run: |
+          sed -i '/^org.gradle.java.home/d' gradle.properties
+          touch build.log
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -36,11 +44,7 @@ jobs:
         id: build
         run: |
           set -o pipefail
-          # gradle.properties points org.gradle.java.home at a Windows path;
-          # the command line value wins over it.
-          gradle --no-daemon --console=plain \
-            -Dorg.gradle.java.home="$JAVA_HOME" \
-            assembleDebug 2>&1 | tee build.log
+          gradle --no-daemon --console=plain assembleDebug 2>&1 | tee build.log
 
       - name: Upload APK
         if: success()
@@ -66,6 +70,7 @@ jobs:
             echo "== last 60 lines =="
             tail -n 60 build.log
           } > /tmp/ci/summary.txt
+          [ -s build.log ] || echo '(build step produced no output; see the Actions page for the failing setup step)' > build.log
           cp build.log /tmp/ci/build.log
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
