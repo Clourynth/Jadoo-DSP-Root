@@ -161,6 +161,7 @@ import com.jadoo.amp.audio.EqBands
 import com.jadoo.amp.audio.SurroundMode
 import com.jadoo.amp.settings.SavedEqPreset
 import com.jadoo.amp.ui.components.AppearanceSection
+import com.jadoo.amp.ui.components.EngineModeSection
 import com.jadoo.amp.ui.components.LanguageSection
 import com.jadoo.amp.ui.components.Entrance
 import com.jadoo.amp.ui.components.FeatureGroup
@@ -2853,6 +2854,13 @@ private fun SettingsScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // ── Engine (DynamicsProcessing or the native library) ─────────────
+        Entrance(2) {
+            Column {
+                EngineModeSection()
             }
         }
 

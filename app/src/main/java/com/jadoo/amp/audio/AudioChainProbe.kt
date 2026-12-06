@@ -429,7 +429,7 @@ object AudioChainProbe {
             val line = raw.trim()
             if (line.startsWith("package=")) currentPackage = line.removePrefix("package=").trim()
             else if (line.startsWith("state=PlaybackState") && line.contains("state=PLAYING") &&
-                currentPackage != null && !currentPackage.startsWith("com.jadoo.amp")) return currentPackage
+                currentPackage != null && currentPackage != "com.jadoo.amp") return currentPackage
         }
         return null
     }

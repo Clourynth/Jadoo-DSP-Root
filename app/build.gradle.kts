@@ -22,8 +22,6 @@ android {
         // after 1.6.9; a "-hotfix" suffix would parse equal to 1.6.9 and never
         // be offered. The release is titled "v1.6.9-hotfix".
         versionName = "1.7.0"
-        // Launcher label; the debug build overrides it so both can be installed.
-        manifestPlaceholders["appLabel"] = "JadOO DSP"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -58,13 +56,6 @@ android {
     }
 
     buildTypes {
-        // Side-by-side test build for the native engine (stage 2+): its own
-        // application id so it never replaces the real JadOO DSP install.
-        debug {
-            applicationIdSuffix = ".root"
-            versionNameSuffix = "-native"
-            manifestPlaceholders["appLabel"] = "JadOO DSP Root"
-        }
         release {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true

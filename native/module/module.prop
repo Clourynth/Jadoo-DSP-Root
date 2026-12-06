@@ -1,0 +1,6 @@
+id=jadoodsp_fx
+name=JadOO DSP Native Engine
+version=v0.2.0-stage3
+versionCode=2
+author=JadOO
+description=Native audio effect library for JadOO DSP (global session 0): pre gain, post gain, Mobile Bass. Used only when the app is set to Library mode.

@@ -48,7 +48,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import com.jadoo.amp.settings.EngineMode
+import com.jadoo.amp.settings.ProcessingMode
 
 class JadooDspService : Service() {
 
@@ -75,6 +78,15 @@ class JadooDspService : Service() {
         }
     )
     val dspEngine = DspEngine()
+
+    // ── Engine mode ──────────────────────────────────────────────────────
+    // Dynamics: every feature through DynamicsProcessing (default). Library:
+    // the native effect library from the KernelSU module does the processing
+    // and DynamicsProcessing is never created. See EngineMode.
+    private var appliedMode = ProcessingMode.Dynamics
+    private val libraryMode: Boolean get() = appliedMode == ProcessingMode.Library
+    /** Earliest time another attempt to create the native effect is made after a failure. */
+    private var libraryRetryAtMs = 0L
     private var mediaSessionManager: MediaSessionManager? = null
     private lateinit var sessionController: SessionController
     private lateinit var sessionPreferences: SessionPreferences
@@ -671,6 +683,12 @@ class JadooDspService : Service() {
                 syncProfileForActiveApp()
             }
         }
+
+        // The stored engine mode has to be known before the first attach.
+        runBlocking { EngineMode.load(this@JadooDspService) }
+        appliedMode = EngineMode.mode.value
+        dspEngine.libraryBlocked = libraryMode
+        serviceScope.launch { EngineMode.mode.collect { onProcessingModeChanged(it) } }
 
         startForegroundService()
         registerMediaSessionListener()
@@ -1809,6 +1827,7 @@ class JadooDspService : Service() {
         audioDeviceHandlerThread?.quitSafely()
         audioDeviceHandlerThread = null
         audioDeviceHandler = null
+        NativeEngine.stop()
         dspEngine.release()
         serviceScope.cancel()
     }
@@ -1937,6 +1956,15 @@ class JadooDspService : Service() {
     }
 
     private fun attachSession(sessionId: Int, packageName: String? = _activePackageName.value, forceReattach: Boolean = false) {
+        if (libraryMode) {
+            // The native effect lives on the global mix and survives track and
+            // app changes; there is nothing to re-attach, only to (re)apply.
+            _audioSessionId.value = sessionId
+            _activePackageName.value = packageName
+            applyLibrary()
+            updateNotification()
+            return
+        }
         if (hearPrintTestActive || !hasActiveDspFeatures()) {
             // Nothing to process — stay (or become) fully bypassed.
             if (dspEngine.dynamicsProcessing != null) {
@@ -2036,6 +2064,7 @@ class JadooDspService : Service() {
     }
 
     private fun detachSession() {
+        if (libraryMode) NativeEngine.stop()
         dspEngine.release()
         scheduleResponseRefresh()
         _audioSessionId.value = null
@@ -2471,6 +2500,11 @@ class JadooDspService : Service() {
     fun setMobileBassIntensity(value: Float) {
         val clamped = value.coerceIn(0f, 1f)
         _mobileBassIntensity.value = clamped
+        if (libraryMode) {
+            if (_masterEnabled.value) applyLibrary()
+            saveSession()
+            return
+        }
         if (_mobileBassEnabled.value && _masterEnabled.value) {
             dspEngine.updateMobileBassIntensity(clamped, _analogBassEnabled.value, _dbfbMode.value)
             refreshHeadroom()
@@ -2697,6 +2731,10 @@ class JadooDspService : Service() {
     }
 
     private fun rebuildDspTopology() {
+        if (libraryMode) {
+            applyLibrary()
+            return
+        }
         val sessionId = _audioSessionId.value
         if (sessionId == null) {
             Log.d(TAG, "rebuildDspTopology skipped — no active session")
@@ -3045,6 +3083,58 @@ class JadooDspService : Service() {
      * writes settle — after the 60 ms PreEQ glides, and once per burst rather
      * than per band. See DspEngine.staticResponseDb.
      */
+    // ── Library mode ─────────────────────────────────────────────────────
+
+    /**
+     * Pushes the ported features to the native effect, creating it on the
+     * global mix first if needed. Only pre gain, post gain and Mobile Bass are
+     * ported; every other feature does nothing in this mode.
+     */
+    private fun applyLibrary() {
+        if (!_masterEnabled.value || hearPrintTestActive) {
+            NativeEngine.stop()
+            _dspBypassed.value = true
+            return
+        }
+        if (!NativeEngine.state.value.created) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now < libraryRetryAtMs) {
+                _dspBypassed.value = true
+                return
+            }
+            NativeEngine.start()
+            if (!NativeEngine.state.value.created) libraryRetryAtMs = now + 5_000L
+        }
+        val st = NativeEngine.state.value
+        if (!st.created || st.outdatedModule) {
+            _dspBypassed.value = true
+            return
+        }
+        NativeEngine.setPreGainDb(_preGainDb.value)
+        NativeEngine.setPostGainDb(_postGainDb.value)
+        NativeEngine.setMobileBass(_mobileBassEnabled.value, _mobileBassIntensity.value)
+        _dspBypassed.value = false
+    }
+
+    private fun onProcessingModeChanged(mode: ProcessingMode) {
+        if (mode == appliedMode) return
+        appliedMode = mode
+        dspEngine.libraryBlocked = libraryMode
+        if (libraryMode) {
+            // Free the DynamicsProcessing and any LoudnessEnhancer before the
+            // native effect takes over: the two must never run together.
+            dspEngine.release()
+            libraryRetryAtMs = 0L
+            _dspBypassed.value = true
+            if (_masterEnabled.value) applyLibrary()
+            scheduleResponseRefresh()
+        } else {
+            NativeEngine.stop()
+            if (_masterEnabled.value) resolveAndAttachSession()
+        }
+        updateNotification()
+    }
+
     private fun scheduleResponseRefresh() {
         responseJob?.cancel()
         responseJob = serviceScope.launch {

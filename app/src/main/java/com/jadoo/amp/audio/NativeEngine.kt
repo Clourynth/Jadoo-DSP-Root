@@ -12,14 +12,16 @@ import java.nio.ByteOrder
 import java.util.UUID
 
 /**
- * Bridge to the JadOO native effect library (module "jadoodsp_fx").
+ * Bridge to the JadOO native effect library (module "jadoodsp_fx", engine v2).
  *
  * The library is loaded by the audio HAL, not by this app: this class only asks
  * the framework for an instance of it on the global output mix (session 0) and
  * sends it parameters. If the KernelSU module is not installed the effect does
  * not exist and [start] reports that instead of failing silently.
  *
- * Wire format (see jadoo_fx.c): parameter = int32 LE id, value = 4 bytes LE.
+ * Wire format (see native/src/jadoo_fx.c): parameter = int32 LE id, value = 4
+ * bytes LE. Only the features ported to the library are here: pre gain, post
+ * gain and Mobile Bass.
  */
 object NativeEngine {
     private const val TAG = "NativeEngine"
@@ -29,21 +31,29 @@ object NativeEngine {
     val EFFECT_UUID: UUID = UUID.fromString("54f28b42-a800-4422-acde-1a718d016591")
     const val SESSION_GLOBAL = 0
 
-    const val PARAM_GAIN_DB = 0x0001
     const val PARAM_BYPASS = 0x0002
+    const val PARAM_PRE_GAIN_DB = 0x0010
+    const val PARAM_POST_GAIN_DB = 0x0011
+    const val PARAM_MOBILE_BASS_ENABLE = 0x0020
+    const val PARAM_MOBILE_BASS_AMOUNT = 0x0021
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
     const val PARAM_CHANNELS = 0x0102
     const val PARAM_FORMAT = 0x0103
     const val PARAM_PROCESS_CALLS = 0x0104
+    const val PARAM_CLIP_HITS = 0x0105
 
-    const val GAIN_MIN_DB = -24f
+    /** The library this app expects; an older module reports a lower number. */
+    const val EXPECTED_VERSION = 2
+
+    const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
 
     data class State(
         val created: Boolean = false,
         val enabled: Boolean = false,
         val hasControl: Boolean = false,
+        val outdatedModule: Boolean = false,
         val message: String = "Not started",
     )
 
@@ -73,12 +83,16 @@ object NativeEngine {
             effect = fx
             val en = fx.setEnabled(true)
             val ver = readInt(PARAM_VERSION)
+            val stale = ver != EXPECTED_VERSION
             publish(
                 State(
                     created = true,
                     enabled = en == AudioEffect.SUCCESS,
                     hasControl = fx.hasControl(),
-                    message = "Effect created on session 0, setEnabled=$en, library version=$ver",
+                    outdatedModule = stale,
+                    message = if (stale)
+                        "Effect created, but the module reports library version $ver (need $EXPECTED_VERSION): update the module and reboot"
+                    else "Effect created on session 0, library version $ver",
                 )
             )
         } catch (e: InvocationTargetException) {
@@ -113,18 +127,23 @@ object NativeEngine {
     }
 
     @Synchronized
-    fun setGainDb(db: Float): Int {
-        val v = db.coerceIn(GAIN_MIN_DB, GAIN_MAX_DB)
-        val r = writeParam(PARAM_GAIN_DB, floatBytes(v))
-        publish(_state.value.copy(message = "gain ${"%.1f".format(v)} dB -> status $r"))
-        return r
+    fun setPreGainDb(db: Float): Int =
+        writeParam(PARAM_PRE_GAIN_DB, floatBytes(db.coerceIn(GAIN_MIN_DB, GAIN_MAX_DB)))
+
+    @Synchronized
+    fun setPostGainDb(db: Float): Int =
+        writeParam(PARAM_POST_GAIN_DB, floatBytes(db.coerceIn(GAIN_MIN_DB, GAIN_MAX_DB)))
+
+    @Synchronized
+    fun setMobileBass(enabled: Boolean, amount: Float): Int {
+        val a = writeParam(PARAM_MOBILE_BASS_AMOUNT, floatBytes(amount.coerceIn(0f, 1f)))
+        val b = writeParam(PARAM_MOBILE_BASS_ENABLE, intBytes(if (enabled) 1 else 0))
+        return if (a != AudioEffect.SUCCESS) a else b
     }
 
     @Synchronized
     fun setBypass(bypass: Boolean): Int {
-        val r = writeParam(PARAM_BYPASS, intBytes(if (bypass) 1 else 0))
-        publish(_state.value.copy(message = "bypass=$bypass -> status $r"))
-        return r
+        return writeParam(PARAM_BYPASS, intBytes(if (bypass) 1 else 0))
     }
 
     /** Diagnostic counters kept by the library; null when the effect is not running. */
@@ -137,6 +156,7 @@ object NativeEngine {
             "channels" to readInt(PARAM_CHANNELS),
             "format" to readInt(PARAM_FORMAT),
             "processCalls" to readInt(PARAM_PROCESS_CALLS),
+            "clipHits" to readInt(PARAM_CLIP_HITS),
         )
     }
 

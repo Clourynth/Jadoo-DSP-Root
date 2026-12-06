@@ -79,6 +79,14 @@ class DspEngine {
     var dynamicsProcessing: DynamicsProcessing? = null
         private set
 
+    /**
+     * Library mode: the native effect library does the processing, so this
+     * engine must never create a DynamicsProcessing or a LoudnessEnhancer.
+     * [attach] refuses while this is set. The service also stops calling it;
+     * this is the guarantee that holds even if some path is missed.
+     */
+    @Volatile var libraryBlocked = false
+
     private var preGainDb = 0f
     private var postGainDb = 0f
     // Cached limiter reference so setPostGain can update postGain reliably
@@ -467,6 +475,10 @@ class DspEngine {
         sbcConditioningEnabled: Boolean = false,
         sbcCrestCutoffHz: Float = 11_025f
     ): Boolean = synchronized(this) {
+        if (libraryBlocked) {
+            Log.w("DspEngine", "attach refused: library mode is active")
+            return@synchronized false
+        }
         // Any in-flight glide is targeting the OLD DynamicsProcessing
         // instance this attach() is about to replace — cancel rather than
         // let it keep stepping toward a now-stale target on the new one.

@@ -35,7 +35,7 @@
         android:allowBackup="true"
         android:icon="@mipmap/ic_jadoo_dsp"
         android:roundIcon="@mipmap/ic_jadoo_dsp"
-        android:label="${appLabel}"
+        android:label="JadOO DSP"
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true"
         android:localeConfig="@xml/locales_config"

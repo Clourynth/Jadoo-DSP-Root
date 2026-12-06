@@ -56,6 +56,12 @@
     <string name="dash_group_device_type">Driver type</string>
     <string name="dash_group_sound">Sound</string>
     <string name="dash_group_appearance">Appearance</string>
+    <string name="dash_group_engine">Engine</string>
+    <string name="dash_engine_library_title">Library mode (root module)</string>
+    <string name="dash_engine_off">Off: every feature runs through Android\'s DynamicsProcessing.</string>
+    <string name="dash_engine_on_ok">On: JadOO\'s own audio library is processing. Only Pre gain, Post gain and Mobile Bass work in this mode; every other effect stays silent until it is ported.</string>
+    <string name="dash_engine_on_missing">On, but the library is not available: nothing is being processed. %1$s</string>
+    <string name="dash_engine_on_outdated">On, but the installed module is outdated: nothing is being processed. Install the latest JadOO DSP Native Engine module and reboot.</string>
     <string name="dash_group_backup">Backup</string>
     <string name="dash_group_diagnostics">Diagnostics</string>
     <string name="dash_group_system">System</string>

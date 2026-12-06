@@ -54,6 +54,19 @@ jobs:
           path: app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
+      # The KernelSU module (prebuilt arm64 library inside) for Library mode.
+      - name: Package the native engine module
+        run: |
+          mkdir -p dist
+          (cd native/module && zip -qr ../../dist/JadOO-DSP-Native-Engine-module.zip .)
+
+      - name: Upload module
+        uses: actions/upload-artifact@v4
+        with:
+          name: JadOO-DSP-native-engine-module
+          path: dist/JadOO-DSP-Native-Engine-module.zip
+          if-no-files-found: error
+
       - name: Publish build log to ci-logs branch
         if: always()
         run: |
