@@ -1,0 +1,73 @@
+name: Build debug APK
+
+# Builds the app on every push to native-engine (or on demand), uploads the APK
+# as an artifact, and pushes a short build log to the ci-logs branch so a failed
+# build can be read without opening the Actions UI.
+on:
+  push:
+    branches: [native-engine]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        id: build
+        run: |
+          set -o pipefail
+          # gradle.properties points org.gradle.java.home at a Windows path;
+          # the command line value wins over it.
+          ./gradlew --no-daemon --console=plain \
+            -Dorg.gradle.java.home="$JAVA_HOME" \
+            assembleDebug 2>&1 | tee build.log
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JadOO-DSP-debug-apk
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - name: Publish build log to ci-logs branch
+        if: always()
+        run: |
+          set +e
+          mkdir -p /tmp/ci
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "result: ${{ steps.build.outcome }}"
+            echo "run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "== errors =="
+            grep -nE '^e: |^w: .*(Unresolved|Deprecated)|error:|FAILED|What went wrong' -A6 build.log | head -150
+            echo
+            echo "== last 60 lines =="
+            tail -n 60 build.log
+          } > /tmp/ci/summary.txt
+          cp build.log /tmp/ci/build.log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan ci-logs-out
+          cp /tmp/ci/summary.txt summary.txt
+          cp /tmp/ci/build.log build.log
+          git add summary.txt build.log
+          git commit -m "build log for $GITHUB_SHA"
+          git push --force origin HEAD:ci-logs
