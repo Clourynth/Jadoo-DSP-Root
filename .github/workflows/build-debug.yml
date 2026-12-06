@@ -23,13 +23,14 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # The repo has no gradle-wrapper.jar (*.jar is gitignored), so ./gradlew
+      # cannot run. Use the same Gradle version the wrapper properties pin.
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
 
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
 
       - name: Build debug APK
         id: build
@@ -37,7 +38,7 @@ jobs:
           set -o pipefail
           # gradle.properties points org.gradle.java.home at a Windows path;
           # the command line value wins over it.
-          ./gradlew --no-daemon --console=plain \
+          gradle --no-daemon --console=plain \
             -Dorg.gradle.java.home="$JAVA_HOME" \
             assembleDebug 2>&1 | tee build.log
 
