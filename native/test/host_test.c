@@ -77,6 +77,32 @@ static int32_t set_f(effect_handle_t h, int32_t id, float v) { return set_param(
 static int32_t set_i(effect_handle_t h, int32_t id, int32_t v) { return set_param(h, id, &v, 4); }
 static int32_t set_pre(effect_handle_t h, float db) { return set_f(h, 0x10, db); }
 static int32_t set_post(effect_handle_t h, float db) { return set_f(h, 0x11, db); }
+/* The Mobile Bass plan exactly as DspEngine.planMbc / configureMobileBassPostEq build it */
+static int mb_state_on = 0;
+static float mb_state_amt = 0.5f;
+static void mb_send(effect_handle_t h)
+{
+    if (!mb_state_on)
+    {
+        int32_t zero = 0;
+        set_param(h, 0x40, &zero, 4);
+        float off[9] = { 0 };
+        set_param(h, 0x42, off, 36);
+        return;
+    }
+    const float a = mb_state_amt;
+    const float bands[3][11] = {
+        { 0, 90.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 0.0f },
+        { 1, 300.0f, 60.0f, 180.0f, 1.1f + 0.2f * a, -16.0f, 8.0f, -85.0f, 1.0f, 0.0f, 6.0f * a },
+        { 2, 20000.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 0.0f } };
+    for (int i = 0; i < 3; i++) set_param(h, 0x41, bands[i], 44);
+    int32_t three = 3;
+    set_param(h, 0x40, &three, 4);
+    float post[9] = { 1, 90.0f, 0.0f, 300.0f, 2.5f * a, 800.0f, 0.0f, 20000.0f, 0.0f };
+    set_param(h, 0x42, post, 36);
+}
+static void mb_on(effect_handle_t h, int on) { mb_state_on = on; mb_send(h); }
+static void mb_amt(effect_handle_t h, float a) { mb_state_amt = a; mb_send(h); }
 static int32_t set_eq(effect_handle_t h, const float *g) { float both[30]; memcpy(both, g, 60); memcpy(both + 15, g, 60); return set_param(h, 0x30, both, 120); }
 static int32_t set_eq2(effect_handle_t h, const float *l, const float *r) { float both[30]; memcpy(both, l, 60); memcpy(both + 15, r, 60); return set_param(h, 0x30, both, 120); }
 
@@ -415,6 +441,38 @@ static void test_eq(void)
     AELI.release_effect(h);
 }
 
+static void test_generic_tables(void)
+{
+    effect_handle_t h = ready_float(48000);
+    /* three zones: <=500 Hz flat, 500..2000 Hz +4 dB MBC post gain, rest flat with PostEQ -3 dB above 5 kHz */
+    const float bands[3][11] = {
+        { 0, 500.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 0.0f },
+        { 1, 2000.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 4.0f },
+        { 2, 20000.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 0.0f } };
+    for (int i = 0; i < 3; i++) CHECK(set_param(h, 0x41, bands[i], 44) == 0, "set band %d", i);
+    int32_t three = 3;
+    CHECK(set_param(h, 0x40, &three, 4) == 0, "set count");
+    float post[9] = { 1, 1000.0f, 0.0f, 5000.0f, 0.0f, 8000.0f, -3.0f, 20000.0f, -3.0f };
+    CHECK(set_param(h, 0x42, post, 36) == 0, "set PostEQ");
+    double g = sine_gain_db(h, 1000.0, 0.01, 3.0, 48000);
+    CHECK(fabs(g - 4.0) < 0.15, "zone 2 +4 dB at 1 kHz: %+.3f", g);
+    g = sine_gain_db(h, 150.0, 0.01, 2.0, 48000);
+    CHECK(fabs(g) < 0.1, "zone 1 flat: %+.3f", g);
+    g = sine_gain_db(h, 10000.0, 0.01, 2.0, 48000);
+    CHECK(fabs(g + 3.0) < 0.15, "PostEQ -3 dB at 10 kHz: %+.3f", g);
+    g = sine_gain_db(h, 3000.0, 0.01, 2.0, 48000);
+    CHECK(fabs(g) < 0.1, "3 kHz flat: %+.3f", g);
+    /* expander: very quiet signal in band 2 is pushed down below the gate */
+    float gate[11] = { 1, 2000.0f, 5.0f, 65.0f, 1.0f, 0.0f, 0.0f, -40.0f, 2.0f, 0.0f, 0.0f };
+    set_param(h, 0x41, gate, 44);
+    set_param(h, 0x42, (float[9]){ 0 }, 36);
+    g = sine_gain_db(h, 1000.0, 0.001, 3.0, 48000); /* env about -63 dB, 23 dB below the gate -> -23 dB more */
+    CHECK(g < -15.0, "expander pulls a signal under the noise gate down: %+.2f", g);
+    g = sine_gain_db(h, 1000.0, 0.2, 3.0, 48000);
+    CHECK(fabs(g) < 0.1, "expander idle above the gate: %+.3f", g);
+    AELI.release_effect(h);
+}
+
 static void test_mobile_bass_response(void)
 {
     const uint32_t rates[] = { 44100, 48000, 96000 };
@@ -424,8 +482,8 @@ static void test_mobile_bass_response(void)
         effect_handle_t h = ready_float(rate);
         const double N = block_of(h);
         const double f164 = 7.0 * rate / N; /* bin centre inside the leveler band */
-        set_i(h, 0x20, 1);
-        set_f(h, 0x21, 1.0f);
+        mb_on(h, 1);
+        mb_amt(h, 1.0f);
 
         /* quiet: compressor idle, response is makeup 6 dB + PostEQ 2.5 dB */
         double g = sine_gain_db(h, f164, 0.01, 3.0, rate);
@@ -443,15 +501,15 @@ static void test_mobile_bass_response(void)
         const double gr = (1.0 / 1.3 - 1.0) * (env + 16.0);
         CHECK(fabs(g - (8.5 + gr)) < 0.4, "[%u] A=0.5: %+.3f dB, formula %+.3f", rate, g, 8.5 + gr);
 
-        set_f(h, 0x21, 0.5f);
+        mb_amt(h, 0.5f);
         g = sine_gain_db(h, f164, 0.01, 3.0, rate);
         CHECK(fabs(g - 4.25) < 0.15, "[%u] amount 0.5: %+.3f dB, want +4.25", rate, g);
-        set_f(h, 0x21, 0.0f);
+        mb_amt(h, 0.0f);
         g = sine_gain_db(h, f164, 0.01, 3.0, rate);
         CHECK(fabs(g) < 0.05, "[%u] amount 0 quiet: %+.4f", rate, g);
 
         /* off again: pure delay, flat */
-        set_i(h, 0x20, 0);
+        mb_on(h, 0);
         size_t lat;
         double e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 1.0, 30000, &lat);
         CHECK(e < 2e-6, "[%u] off -> identity delay error %g", rate, e);
@@ -464,7 +522,7 @@ static void test_mobile_bass_behaviour(void)
     float in[960], out[960];
     double idx = 0, w = 2.0 * PI * 164.0625 / 48000.0;
     effect_handle_t h = ready_float(48000);
-    set_i(h, 0x20, 1);
+    mb_on(h, 1);
     /* channels are independent: left only in, right stays exactly silent */
     int silent = 1;
     for (int blk = 0; blk < 80; blk++)
@@ -482,7 +540,7 @@ static void test_mobile_bass_behaviour(void)
     for (int r = 0; r < 5; r++)
     {
         h = ready_float(rates[r]);
-        set_i(h, 0x20, 1); set_f(h, 0x21, 1.0f); set_pre(h, 12.0f); set_post(h, 12.0f);
+        mb_on(h, 1); mb_amt(h, 1.0f); set_pre(h, 12.0f); set_post(h, 12.0f);
         int ok = 1;
         for (int blk = 0; blk < 400; blk++)
         {
@@ -500,7 +558,7 @@ static void test_mobile_bass_behaviour(void)
 
     /* silence after loud input decays to nothing */
     h = ready_float(48000);
-    set_i(h, 0x20, 1); set_f(h, 0x21, 1.0f);
+    mb_on(h, 1); mb_amt(h, 1.0f);
     for (int i = 0; i < 960; i++) in[i] = 0.5f;
     for (int k = 0; k < 20; k++) run(h, in, out, 480);
     memset(in, 0, sizeof in);
@@ -570,7 +628,7 @@ static void test_accumulate_inplace_channels(void)
     run(h, s, so, 5000);
     int ok = 1; for (int c = 0; c < 6; c++) ok &= near(so[6 * 4999 + c], 0.5f * 0.25119f, 1e-4f);
     CHECK(ok, "5.1 all channels gained");
-    set_i(h, 0x20, 1);
+    mb_on(h, 1);
     CHECK(configure(h, 48000, 0xFFFu, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config 12 channels");
     for (int i = 0; i < 12 * 5000; i++) s[i] = 0.2f * (float)sin(0.05 * (i / 12));
     run(h, s, so, 5000);
@@ -585,17 +643,22 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 5, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 6, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
     CHECK(get_param(h, 0x10, &f) == 0 && f == 0.0f, "default pre gain");
-    CHECK(get_param(h, 0x20, &v) == 0 && v == 0, "mobile bass off by default");
-    CHECK(get_param(h, 0x21, &f) == 0 && near(f, 0.5f, 1e-6f), "default amount %f", f);
-    CHECK(set_f(h, 0x21, 7.0f) == 0 && get_param(h, 0x21, &f) == 0 && f == 1.0f, "amount clamps to 1");
-    CHECK(set_f(h, 0x21, -1.0f) == 0 && get_param(h, 0x21, &f) == 0 && f == 0.0f, "amount clamps to 0");
-    CHECK(set_f(h, 0x21, NAN) == -EINVAL, "NaN amount refused");
-    CHECK(set_i(h, 0x20, 5) == 0 && get_param(h, 0x20, &v) == 0 && v == 1, "any nonzero enables");
+    CHECK(get_param(h, 0x40, &v) == 0 && v == 0, "no MBC bands by default");
+    int32_t cnt = 99;
+    CHECK(set_param(h, 0x40, &cnt, 4) == -EINVAL, "band count above the maximum refused");
+    cnt = 5;
+    CHECK(set_param(h, 0x40, &cnt, 4) == 0 && get_param(h, 0x40, &v) == 0 && v == 5, "band count set");
+    float band[11] = { 40, 90, 5, 65, 1, 0, 0, -90, 1, 0, 0 };
+    CHECK(set_param(h, 0x41, band, 44) == -EINVAL, "band index out of range refused");
+    band[0] = 2; band[3] = NAN;
+    CHECK(set_param(h, 0x41, band, 44) == -EINVAL, "NaN band refused");
+    CHECK(set_param(h, 0x41, band, 40) == -EINVAL, "short band refused");
+    cnt = 0; set_param(h, 0x40, &cnt, 4);
 
     /* truncated command buffer: claims a 4 byte value but is too short */
     uint8_t buf[16];
@@ -650,6 +713,7 @@ int main(void)
     test_engine_basics();
     test_gain();
     test_eq();
+    test_generic_tables();
     test_mobile_bass_response();
     test_mobile_bass_behaviour();
     test_formats();
