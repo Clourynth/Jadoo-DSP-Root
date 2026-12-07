@@ -17,7 +17,7 @@ for f in /vendor/etc/audio_effects*.xml /odm/etc/audio_effects*.xml; do
 done
 [ "$FOUND_XML" = "1" ] || abort "! no audio_effects*.xml found in /vendor/etc or /odm/etc"
 
-ui_print "- JadOO DSP Native Engine v0.7.1"
+ui_print "- JadOO DSP Native Engine v0.7.2"
 ui_print "  Pre gain, post gain and Mobile Bass. Applied only while the JadOO DSP app"
 ui_print "  is set to Library mode. Reboot to load the new library."
 

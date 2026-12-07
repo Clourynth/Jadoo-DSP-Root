@@ -477,17 +477,19 @@ static int stft_configure(jadoo_t *e)
         e->cosT[k] = (float)c;
         e->sinT[k] = (float)s;
     }
-    /* flat-top Hann with overlap = N / 2 is the periodic Hann window; the
-     * analysis and synthesis window is its square root. windowRms is taken
-     * from that square-rooted window, as DPFrequency::configure does. */
+    /* RDSP_WINDOW_HANNING_FLAT_TOP with overlap = N / 2 (fill_window in RDsp.h): both
+     * ramps use 0.5 * (1 - cos(2 pi k / (2 * overlap - 1))) with k = i, i.e. a
+     * symmetric Hann (N - 1 in the denominator), no flat part. The analysis and
+     * synthesis window is its square root; windowRms is taken from that
+     * square-rooted window, as DPFrequency::configure does. */
     double sq = 0.0;
     for (uint32_t i = 0; i < n; i++)
     {
         double s, c;
-        sincos_full(6.283185307179586476925 * (double)i / (double)n, &s, &c);
+        sincos_full(6.283185307179586476925 * (double)i / (double)(n - 1), &s, &c);
         const double w = 0.5 * (1.0 - c);
         e->win[i] = (float)my_sqrt(w);
-        sq += (double)e->win[i] * (double)e->win[i]; /* DP sums the square of the already square-rooted window */
+        sq += (double)e->win[i] * (double)e->win[i];
     }
     double rms = my_sqrt(sq / (double)n);
     e->windowRms = (float)(rms > JADOO_MIN_ENVELOPE ? rms : JADOO_MIN_ENVELOPE);
@@ -613,14 +615,14 @@ static void refresh_params(jadoo_t *e)
 
     const uint32_t h = e->hop;
     /* PreEQ factor vectors (DPFrequency::updateParameters): bins inside a band get
-     * band gain * input gain, bins outside every band only the input gain */
+     * band gain * input gain, bins above the last band stay at 1.0 */
     const float inDb = clampf(bits_to_float(pre), JADOO_GAIN_MIN_DB, JADOO_GAIN_MAX_DB);
     const float inLin = db_to_linear(inDb);
     for (int c = 0; c < JADOO_EQ_CH; c++)
     {
         float *pf = e->preFac[c];
         for (uint32_t k = 0; k < h; k++)
-            pf[k] = inLin;
+            pf[k] = 1.0f; /* DP's factor vector starts at 1.0 and only band bins are written */
         for (int b = 0; b < JADOO_EQ_BANDS; b++)
         {
             const float g = clampf(bits_to_float(eq[c][b]), JADOO_EQ_MIN_DB, JADOO_EQ_MAX_DB);
