@@ -44,7 +44,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 2
+    const val EXPECTED_VERSION = 3
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f

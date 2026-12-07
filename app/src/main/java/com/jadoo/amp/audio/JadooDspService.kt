@@ -1095,6 +1095,10 @@ class JadooDspService : Service() {
      * full picture.
      */
     private fun refreshHeadroom() {
+        if (libraryMode) {
+            if (_masterEnabled.value) applyLibrary()
+            return
+        }
         dspEngine.updateHeadroom(
             hiResEnabled = _hiResUpscalerEnabled.value,
             dbfbMode = _dbfbMode.value,
@@ -3090,6 +3094,26 @@ class JadooDspService : Service() {
      * global mix first if needed. Only pre gain, post gain and Mobile Bass are
      * ported; every other feature does nothing in this mode.
      */
+    /**
+     * The automatic input trim DspEngine.attach would pick (precise gain
+     * staging, honouring "keep full loudness" and the volume headroom), for the
+     * ported features only: the EQ curves are flat and only Mobile Bass can
+     * add a stage boost, so this is the same levelMatchTrimDb call with those
+     * inputs. Bluetooth routes trim only the vocal bands of the EQ, which is
+     * flat here, so they get no trim.
+     */
+    private fun libraryTrimDb(): Float {
+        if (!_preciseGainStaging.value || _keepFullLoudness.value) return 0f
+        if (currentOutputDeviceApiType in BLUETOOTH_OUTPUT_TYPES) return 0f
+        val flat = FloatArray(EqBands.count)
+        val boost = dspEngine.stageBoostDb(
+            false, DbfbMode.Off, false, false, 0f,
+            _mobileBassEnabled.value, _mobileBassIntensity.value,
+            false, 0f, featureBassExtension(), featureTrebleExtension()
+        )
+        return dspEngine.levelMatchTrimDb(flat, flat, boost, measureVolumeHeadroom())
+    }
+
     private fun applyLibrary() {
         if (!_masterEnabled.value || hearPrintTestActive) {
             NativeEngine.stop()
@@ -3110,7 +3134,12 @@ class JadooDspService : Service() {
             _dspBypassed.value = true
             return
         }
-        NativeEngine.setPreGainDb(_preGainDb.value)
+        val trimDb = libraryTrimDb()
+        _gainBudgetDb.value = 0f
+        _autoTrimDb.value = trimDb
+        // Same input stage as DspEngine.applyInputGain: pre gain plus the
+        // automatic gain-staging trim, limited to the same +-12 dB.
+        NativeEngine.setPreGainDb((_preGainDb.value + trimDb).coerceIn(-12f, 12f))
         NativeEngine.setPostGainDb(_postGainDb.value)
         NativeEngine.setMobileBass(_mobileBassEnabled.value, _mobileBassIntensity.value)
         _dspBypassed.value = false

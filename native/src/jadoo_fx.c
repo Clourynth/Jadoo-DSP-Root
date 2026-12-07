@@ -1,12 +1,25 @@
 /*
- * JadOO DSP native effect library (engine v2: pre gain, post gain, Mobile Bass)
+ * JadOO DSP native effect library (engine v3: pre gain, post gain, Mobile Bass)
  *
  * A legacy-API (effect_handle_t, HIDL effect HAL) audio effect library that is
  * attached to the global output mix (session 0), the same way the JamesDSP
- * module does. It is a re-implementation of the matching JadOO features that
- * the app builds from Android's DynamicsProcessing; the signal order mirrors
- * that chain: pre gain -> Mobile Bass (compressed 90-300 Hz band plus the
- * PostEQ shelf) -> post gain -> output safety.
+ * module does.
+ *
+ * The signal path is a port of Android's DynamicsProcessing frequency-domain
+ * engine (AOSP frameworks/av media/libeffects/dynamicsproc/dsp/DPFrequency.cpp,
+ * Apache-2.0), restricted to the stages the matching JadOO features use, with
+ * the same numbers the app feeds DynamicsProcessing in DspEngine.kt:
+ *
+ *   per channel, STFT with a sqrt(flat-top Hann) window, hop = block / 2,
+ *   block = smallest power of two >= 42 ms
+ *     PreEQ     input gain (pre gain) on every bin
+ *     MBC       Mobile Bass bands (90 Hz / 300 Hz / 20 kHz), energy detector,
+ *               block-rate attack/release, soft-knee compressor
+ *     PostEQ    Mobile Bass lift on the 90..300 Hz bins
+ *     output    post gain on every bin (the limiter stage's post gain; the
+ *               limiter itself is not ported yet)
+ *
+ * Nothing else is added: no gain ramps, no output clipper.
  *
  * The structure follows the effect-library skeleton published by James34602
  * (JamesDSPManager/Tutorials, Apache-2.0). The AOSP effect API definitions are
@@ -23,7 +36,8 @@
  *   0x0102  channel count     int32                 get
  *   0x0103  audio format      int32                 get
  *   0x0104  process calls     int32 (wraps)         get
- *   0x0105  safety clip hits  int32 (wraps)         get
+ *   0x0105  reserved (0)      int32                 get
+ *   0x0106  block size        int32                 get
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -35,33 +49,30 @@
 
 #include "essential.h"
 
-#define JADOO_ENGINE_VERSION 2
+#define JADOO_ENGINE_VERSION 3
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
-#define JADOO_MAX_MB_CH 8      /* channels that get Mobile Bass; others only gain */
 #define JADOO_CHUNK_SAMPLES 2048 /* samples (frames * channels) converted at a time */
 #define JADOO_MAX_CH 32
 
-/* ramp lengths, milliseconds */
-#define JADOO_GAIN_RAMP_MS 10
-#define JADOO_MB_MIX_RAMP_MS 30
-#define JADOO_MB_AMT_RAMP_MS 10
+/* DPFrequency constants */
+#define JADOO_FRAME_MS 42.0f       /* preferred frame duration the app requests */
+#define JADOO_MIN_BLOCK 8
+#define JADOO_MAX_BLOCK 16384
+#define JADOO_MIN_ENVELOPE 1e-6f
 
-/* Mobile Bass, taken from the DynamicsProcessing plan in DspEngine.kt:
- *   band 90-300 Hz, threshold -16 dB, knee 8 dB, attack 60 ms, release 180 ms,
- *   ratio 1.1 + 0.2 * amount, makeup 6 dB * amount,
- *   PostEQ lift on the same band 2.5 dB * amount. */
-#define JADOO_MB_LOW_HZ 90.0
-#define JADOO_MB_HIGH_HZ 300.0
+/* The Mobile Bass plan from DspEngine.kt (planMbc / configureMobileBassPostEq) */
+#define JADOO_MB_BANDS 3
+#define JADOO_MB_LEVELER 1
+#define JADOO_MB_RATIO_BASE 1.1f
+#define JADOO_MB_RATIO_PER_AMT 0.2f
 #define JADOO_MB_THRESHOLD_DB (-16.0f)
 #define JADOO_MB_KNEE_DB 8.0f
 #define JADOO_MB_ATTACK_MS 60.0f
 #define JADOO_MB_RELEASE_MS 180.0f
-#define JADOO_MB_MAKEUP_DB 6.0f
-#define JADOO_MB_SHELF_DB 2.5f
-
-/* output safety: identity below this level, smooth rounding up to full scale */
-#define JADOO_CLIP_START 0.95f
+#define JADOO_MB_GATE_DB (-85.0f)
+#define JADOO_MB_POST_PER_AMT 6.0f
+#define JADOO_MB_SHELF_PER_AMT 2.5f
 
 enum
 {
@@ -75,7 +86,8 @@ enum
     JADOO_PARAM_CHANNELS = 0x0102,
     JADOO_PARAM_FORMAT = 0x0103,
     JADOO_PARAM_PROCESS_CALLS = 0x0104,
-    JADOO_PARAM_CLIP_HITS = 0x0105
+    JADOO_PARAM_RESERVED = 0x0105,
+    JADOO_PARAM_BLOCK = 0x0106
 };
 
 /* Logging is never done from process(). Host tests compile it out. */
@@ -115,32 +127,26 @@ static int uuid_equals(const effect_uuid_t *a, const effect_uuid_t *b)
 }
 
 /* ------------------------------------------------------------ DSP bits --- */
+/* One MBC band as DynamicsProcessing.MbcBand holds it. */
 typedef struct
 {
-    float cur, target, step;
-    uint32_t left;
-} ramp_t;
+    float cutoffHz;
+    float attackMs, releaseMs;
+    float ratio, threshold, knee, noiseGate, expander;
+    float preGainDb, postGainDb;
+    float thetaAtt, thetaRel; /* block-rate smoothing coefficients */
+    int binStart, binStop;
+} mbc_band_t;
 
+/* Per channel STFT state. */
 typedef struct
 {
-    double b0, b1, b2, a1, a2;
-} biquad_c;
-
-typedef struct
-{
-    double z1, z2;
-} biquad_s;
-
-/* Three-way Linkwitz-Riley split at 90 and 300 Hz. The low band is passed
- * through an all-pass at 300 Hz so that low + mid + high sums back to a flat
- * response (with unity band gains, only the phase moves). */
-enum { MB_LO = 0, MB_REST = 2, MB_MID = 4, MB_HIGH = 6, MB_LOAP_LP = 8, MB_LOAP_HP = 10, MB_STATES = 12 };
-
-typedef struct
-{
-    biquad_s st[MB_STATES]; /* two LR4 sections each: lo, rest, mid, high, low all-pass LP/HP */
-    float lvl;              /* smoothed mid-band level, dBFS */
-} mb_channel_t;
+    float *in;    /* N: previous hop followed by the hop being collected */
+    float *ready; /* H: finished output samples being played out         */
+    float *tail;  /* H: overlap-add tail of the last block               */
+    uint32_t fill;
+    float env[JADOO_MB_BANDS]; /* MBC envelope state per band */
+} stft_ch_t;
 
 /* --------------------------------------------------------------- state --- */
 typedef struct
@@ -162,16 +168,31 @@ typedef struct
 
     /* everything below is touched only from process()/command() under the
      * framework's per-effect lock */
-    ramp_t pre, post, mbMix, mbAmt;
-    int mbRunning;
-    float mbRatioK;     /* 1/ratio - 1                         */
-    float mbStaticLin;  /* makeup + PostEQ lift, linear        */
-    float mbAtk, mbRel; /* one-pole coefficients               */
-    biquad_c lp1, hp1, lp2, hp2; /* 90 Hz low/high-pass, 300 Hz low/high-pass */
-    mb_channel_t mb[JADOO_MAX_MB_CH];
+    uint32_t block, hop; /* N and N / 2 */
+    float windowRms;
+    float *mem;          /* one allocation, carved up below */
+    float *win;          /* N sqrt(flat-top Hann)               */
+    float *cosT, *sinT;  /* N / 2 twiddles                      */
+    float *re, *im;      /* N scratch spectrum                  */
+    float *preFac;       /* N / 2 PreEQ factors (input gain)    */
+    float *postFac;      /* N / 2 PostEQ factors                */
+    uint16_t *rev;       /* bit reversal                        */
+    stft_ch_t ch[JADOO_MAX_CH];
+    float *chMem;        /* per channel buffers                 */
+
+    mbc_band_t band[JADOO_MB_BANDS];
+    int postBinStop[4];  /* PostEQ band edges */
+
+    /* last applied parameters */
+    int pValid;
+    unsigned cPre, cPost, cAmt;
+    int cMb;
+    int mbOn;
+    int preUnity;
+    float outGain;
+    int wasBypass;
 
     uint32_t processCalls;
-    uint32_t clipHits;
 } jadoo_t;
 
 static float bits_to_float(unsigned int b)
@@ -211,6 +232,26 @@ static inline float fast_log2(float x)
     return e + (-1.7417939f + (2.8212026f + (-1.4699568f + (0.44717955f - 0.056570851f * m) * m) * m) * m);
 }
 
+static float linear_to_db(float x)
+{
+    return 6.0205999132796239f * fast_log2(x);
+}
+
+/* sqrt without libm: bit-trick start, Newton refinement */
+static double my_sqrt(double x)
+{
+    if (!(x > 0.0))
+        return 0.0;
+    uint64_t i;
+    memcpy(&i, &x, sizeof i);
+    i = 0x1FF7A3BEA91D9B1BULL + (i >> 1);
+    double y;
+    memcpy(&y, &i, sizeof y);
+    for (int k = 0; k < 5; k++)
+        y = 0.5 * (y + x / y);
+    return y;
+}
+
 static void taylor_sincos(double x, double *s, double *c)
 {
     const double x2 = x * x;
@@ -218,285 +259,404 @@ static void taylor_sincos(double x, double *s, double *c)
     *c = 1 - x2 / 2 * (1 - x2 / 12 * (1 - x2 / 30 * (1 - x2 / 56 * (1 - x2 / 90 * (1 - x2 / 132)))));
 }
 
-/* 2nd order Butterworth section (Q = 1/sqrt 2); two of them make an LR4 */
-static biquad_c design_butter2(double fc, double fs, int highpass)
+/* sine and cosine for 0 <= x < 2 pi, folded into the first octant */
+static void sincos_full(double x, double *s, double *c)
 {
-    double maxfc = fs * 0.2; /* the Taylor series is accurate up to about 1.3 rad */
-    if (fc > maxfc)
-        fc = maxfc;
-    double s, c;
-    taylor_sincos(6.283185307179586 * fc / fs, &s, &c);
-    const double alpha = s / (2.0 * 0.7071067811865476);
-    const double a0 = 1.0 + alpha;
-    biquad_c q;
-    if (highpass)
+    const double hp = 1.5707963267948966;
+    int q = (int)(x / hp);
+    double r = x - (double)q * hp;
+    double sr, cr;
+    if (r > hp * 0.5)
     {
-        q.b0 = (1.0 + c) / 2.0 / a0;
-        q.b1 = -(1.0 + c) / a0;
-        q.b2 = q.b0;
+        taylor_sincos(hp - r, &cr, &sr);
     }
     else
     {
-        q.b0 = (1.0 - c) / 2.0 / a0;
-        q.b1 = (1.0 - c) / a0;
-        q.b2 = q.b0;
+        taylor_sincos(r, &sr, &cr);
     }
-    q.a1 = -2.0 * c / a0;
-    q.a2 = (1.0 - alpha) / a0;
-    return q;
-}
-
-static inline double biquad_run(const biquad_c *q, biquad_s *s, double x)
-{
-    const double y = q->b0 * x + s->z1;
-    s->z1 = q->b1 * x - q->a1 * y + s->z2;
-    s->z2 = q->b2 * x - q->a2 * y;
-    return y;
-}
-
-static void ramp_snap(ramp_t *r, float v)
-{
-    r->cur = r->target = v;
-    r->step = 0.0f;
-    r->left = 0;
-}
-
-static void ramp_retarget(ramp_t *r, float target, uint32_t n)
-{
-    if (target == r->target)
-        return;
-    if (n < 1)
-        n = 1;
-    r->target = target;
-    r->left = n;
-    r->step = (target - r->cur) / (float)n;
-}
-
-static inline float ramp_next(ramp_t *r)
-{
-    if (r->left)
+    switch (q & 3)
     {
-        r->cur += r->step;
-        if (--r->left == 0)
-            r->cur = r->target;
+    case 0: *s = sr; *c = cr; break;
+    case 1: *s = cr; *c = -sr; break;
+    case 2: *s = -sr; *c = -cr; break;
+    default: *s = -cr; *c = sr; break;
     }
-    return r->cur;
 }
 
-static int ramp_settled_at(const ramp_t *r, float v)
+/* ----------------------------------------------------------------- FFT --- */
+/* In-place radix-2 FFT, forward (e^-i). */
+static void fft(const jadoo_t *e, float *re, float *im)
 {
-    return r->left == 0 && r->cur == v && r->target == v;
+    const uint32_t n = e->block;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint32_t j = e->rev[i];
+        if (j > i)
+        {
+            float t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+    for (uint32_t len = 2; len <= n; len <<= 1)
+    {
+        const uint32_t half = len >> 1, step = n / len;
+        for (uint32_t i = 0; i < n; i += len)
+        {
+            for (uint32_t k = 0; k < half; k++)
+            {
+                const float wr = e->cosT[k * step], wi = -e->sinT[k * step];
+                const uint32_t a = i + k, b = a + half;
+                const float tr = re[b] * wr - im[b] * wi;
+                const float ti = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+    }
 }
 
-static uint32_t ms_to_samples(const jadoo_t *e, uint32_t ms)
+/* ------------------------------------------------------- DP configuration - */
+/* DPFrequency: bin range of a band from its upper cutoff */
+static int bin_stop(const jadoo_t *e, float fc)
 {
-    uint32_t n = (uint32_t)((uint64_t)e->sampleRate * ms / 1000u);
-    return n < 1 ? 1 : n;
+    int b = (int)(0.5f + fc * (float)e->block / (float)e->sampleRate);
+    return b;
 }
 
-static void mb_reset_filters(jadoo_t *e)
+static uint32_t dp_block_size(uint32_t fs)
 {
-    memset(e->mb, 0, sizeof e->mb);
-    for (int c = 0; c < JADOO_MAX_MB_CH; c++)
-        e->mb[c].lvl = -120.0f;
+    uint32_t desired = (uint32_t)(JADOO_FRAME_MS * (float)fs / 1000.0f);
+    uint32_t b = JADOO_MIN_BLOCK;
+    while (b < desired && b < JADOO_MAX_BLOCK)
+        b <<= 1;
+    return b;
 }
 
-/* amount (0..1) -> compressor ratio and the static band lift */
-static void mb_set_amount(jadoo_t *e, float amt)
+static void stft_free(jadoo_t *e)
 {
-    const float ratio = 1.1f + 0.2f * amt;
-    e->mbRatioK = 1.0f / ratio - 1.0f;
-    e->mbStaticLin = db_to_linear((JADOO_MB_MAKEUP_DB + JADOO_MB_SHELF_DB) * amt);
+    free(e->mem);
+    free(e->chMem);
+    free(e->rev);
+    e->mem = NULL;
+    e->chMem = NULL;
+    e->rev = NULL;
+    e->block = e->hop = 0;
+    e->configured = 0;
 }
 
-static void mb_design(jadoo_t *e)
+static void stft_clear(jadoo_t *e)
 {
-    const double fs = (double)(e->sampleRate ? e->sampleRate : 48000);
-    e->lp1 = design_butter2(JADOO_MB_LOW_HZ, fs, 0);
-    e->hp1 = design_butter2(JADOO_MB_LOW_HZ, fs, 1);
-    e->lp2 = design_butter2(JADOO_MB_HIGH_HZ, fs, 0);
-    e->hp2 = design_butter2(JADOO_MB_HIGH_HZ, fs, 1);
-    e->mbAtk = exp2f(-1.4426950408889634f / (JADOO_MB_ATTACK_MS * 0.001f * (float)fs));
-    e->mbRel = exp2f(-1.4426950408889634f / (JADOO_MB_RELEASE_MS * 0.001f * (float)fs));
+    if (e->chMem != NULL)
+        memset(e->chMem, 0, (size_t)e->channelCount * (e->block + 2u * e->hop) * sizeof(float));
+    for (uint32_t c = 0; c < e->channelCount; c++)
+    {
+        e->ch[c].fill = 0;
+        for (int b = 0; b < JADOO_MB_BANDS; b++)
+            e->ch[c].env[b] = 0.0f;
+    }
 }
 
-static float requested_pre_linear(jadoo_t *e)
+static void mb_amount_to_bands(jadoo_t *e, float amt)
 {
-    if (atomic_load_explicit(&e->bypass, memory_order_relaxed))
-        return 1.0f;
-    return db_to_linear(bits_to_float(atomic_load_explicit(&e->preBits, memory_order_relaxed)));
+    e->band[JADOO_MB_LEVELER].ratio = JADOO_MB_RATIO_BASE + JADOO_MB_RATIO_PER_AMT * amt;
+    e->band[JADOO_MB_LEVELER].postGainDb = JADOO_MB_POST_PER_AMT * amt;
 }
 
-static float requested_post_linear(jadoo_t *e)
+static void init_bands(jadoo_t *e)
 {
-    if (atomic_load_explicit(&e->bypass, memory_order_relaxed))
-        return 1.0f;
-    return db_to_linear(bits_to_float(atomic_load_explicit(&e->postBits, memory_order_relaxed)));
+    const float bps = (float)e->sampleRate / (float)e->hop; /* blocks per second */
+    memset(e->band, 0, sizeof e->band);
+    /* band 0: 0..90 Hz, transparent (ratio 1, threshold 0 dB, gate -90 dB) */
+    e->band[0] = (mbc_band_t){.cutoffHz = 90.0f, .attackMs = 5.0f, .releaseMs = 65.0f, .ratio = 1.0f,
+                              .threshold = 0.0f, .knee = 0.0f, .noiseGate = -90.0f, .expander = 1.0f};
+    /* band 1: 90..300 Hz leveler, the Mobile Bass band */
+    e->band[1] = (mbc_band_t){.cutoffHz = 300.0f, .attackMs = JADOO_MB_ATTACK_MS, .releaseMs = JADOO_MB_RELEASE_MS,
+                              .ratio = JADOO_MB_RATIO_BASE, .threshold = JADOO_MB_THRESHOLD_DB,
+                              .knee = JADOO_MB_KNEE_DB, .noiseGate = JADOO_MB_GATE_DB, .expander = 1.0f};
+    /* band 2: transparent closing band up to 20 kHz (the plan's fallback band) */
+    e->band[2] = (mbc_band_t){.cutoffHz = 20000.0f, .attackMs = 5.0f, .releaseMs = 65.0f, .ratio = 1.0f,
+                              .threshold = 0.0f, .knee = 0.0f, .noiseGate = -90.0f, .expander = 1.0f};
+    int prevStop = -1;
+    for (int b = 0; b < JADOO_MB_BANDS; b++)
+    {
+        mbc_band_t *m = &e->band[b];
+        m->binStop = bin_stop(e, m->cutoffHz);
+        m->binStart = prevStop + 1;
+        prevStop = m->binStop;
+        m->thetaAtt = exp2f(-1.4426950408889634f / (m->attackMs * 0.001f * bps));
+        m->thetaRel = exp2f(-1.4426950408889634f / (m->releaseMs * 0.001f * bps));
+    }
+    /* PostEQ band edges 90 / 300 / 800 / 20000 Hz */
+    static const float postFc[4] = {90.0f, 300.0f, 800.0f, 20000.0f};
+    for (int i = 0; i < 4; i++)
+        e->postBinStop[i] = bin_stop(e, postFc[i]);
 }
 
-static float requested_mb_mix(jadoo_t *e)
+static int stft_configure(jadoo_t *e)
 {
-    if (atomic_load_explicit(&e->bypass, memory_order_relaxed))
-        return 0.0f;
-    return atomic_load_explicit(&e->mbEnable, memory_order_relaxed) ? 1.0f : 0.0f;
+    stft_free(e);
+    e->block = dp_block_size(e->sampleRate);
+    e->hop = e->block / 2;
+    const uint32_t n = e->block, h = e->hop;
+
+    e->mem = (float *)calloc(1, ((size_t)n * 3 + (size_t)n + (size_t)h * 2) * sizeof(float));
+    e->chMem = (float *)calloc((size_t)e->channelCount, ((size_t)n + 2u * h) * sizeof(float));
+    e->rev = (uint16_t *)calloc(n, sizeof(uint16_t));
+    if (e->mem == NULL || e->chMem == NULL || e->rev == NULL)
+    {
+        stft_free(e);
+        return -ENOMEM;
+    }
+    float *p = e->mem;
+    e->win = p; p += n;
+    e->re = p; p += n;
+    e->im = p; p += n;
+    e->cosT = p; p += h;
+    e->sinT = p; p += h;
+    e->preFac = p; p += h;
+    e->postFac = p; p += h;
+
+    /* bit reversal */
+    uint32_t bits = 0;
+    while ((1u << bits) < n)
+        bits++;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        uint32_t r = 0;
+        for (uint32_t b = 0; b < bits; b++)
+            if (i & (1u << b))
+                r |= 1u << (bits - 1 - b);
+        e->rev[i] = (uint16_t)r;
+    }
+    /* twiddles and window */
+    for (uint32_t k = 0; k < h; k++)
+    {
+        double s, c;
+        sincos_full(6.283185307179586476925 * (double)k / (double)n, &s, &c);
+        e->cosT[k] = (float)c;
+        e->sinT[k] = (float)s;
+    }
+    /* flat-top Hann with overlap = N / 2 is the periodic Hann window; the
+     * analysis and synthesis window is its square root */
+    double sq = 0.0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        double s, c;
+        sincos_full(6.283185307179586476925 * (double)i / (double)n, &s, &c);
+        const double w = 0.5 * (1.0 - c);
+        e->win[i] = (float)my_sqrt(w);
+        sq += w * w;
+    }
+    double rms = my_sqrt(sq / (double)n);
+    e->windowRms = (float)(rms > JADOO_MIN_ENVELOPE ? rms : JADOO_MIN_ENVELOPE);
+
+    for (uint32_t c = 0; c < e->channelCount; c++)
+    {
+        float *q = e->chMem + (size_t)c * (n + 2u * h);
+        e->ch[c].in = q;
+        e->ch[c].ready = q + n;
+        e->ch[c].tail = q + n + h;
+    }
+    init_bands(e);
+    stft_clear(e);
+    e->pValid = 0;
+    e->configured = 1;
+    return 0;
 }
 
-static float requested_mb_amount(jadoo_t *e)
+/* Rebuild the factor vectors from the requested parameters. Called at the
+ * start of every process() call; does nothing unless a request changed. */
+static void refresh_params(jadoo_t *e)
 {
-    return clampf(bits_to_float(atomic_load_explicit(&e->mbAmtBits, memory_order_relaxed)), 0.0f, 1.0f);
+    const unsigned pre = atomic_load_explicit(&e->preBits, memory_order_relaxed);
+    const unsigned post = atomic_load_explicit(&e->postBits, memory_order_relaxed);
+    const unsigned amtBits = atomic_load_explicit(&e->mbAmtBits, memory_order_relaxed);
+    const int mb = atomic_load_explicit(&e->mbEnable, memory_order_relaxed) != 0;
+    if (e->pValid && pre == e->cPre && post == e->cPost && amtBits == e->cAmt && mb == e->cMb)
+        return;
+
+    if (mb && (!e->pValid || !e->cMb))
+    {
+        /* Mobile Bass starts from a fresh MBC state, like a freshly built one */
+        for (uint32_t c = 0; c < e->channelCount; c++)
+            for (int b = 0; b < JADOO_MB_BANDS; b++)
+                e->ch[c].env[b] = 0.0f;
+    }
+    e->pValid = 1;
+    e->cPre = pre;
+    e->cPost = post;
+    e->cAmt = amtBits;
+    e->cMb = mb;
+    e->mbOn = mb;
+
+    const uint32_t h = e->hop;
+    const float preLin = db_to_linear(clampf(bits_to_float(pre), JADOO_GAIN_MIN_DB, JADOO_GAIN_MAX_DB));
+    e->preUnity = preLin == 1.0f;
+    for (uint32_t k = 0; k < h; k++)
+        e->preFac[k] = preLin;
+    e->outGain = db_to_linear(clampf(bits_to_float(post), JADOO_GAIN_MIN_DB, JADOO_GAIN_MAX_DB));
+
+    const float amt = clampf(bits_to_float(amtBits), 0.0f, 1.0f);
+    mb_amount_to_bands(e, amt);
+
+    /* PostEQ: 90 Hz 0 dB, 300 Hz amt * 2.5 dB, 800 Hz 0 dB, 20 kHz 0 dB */
+    const float shelf = db_to_linear(JADOO_MB_SHELF_PER_AMT * amt);
+    for (uint32_t k = 0; k < h; k++)
+        e->postFac[k] = 1.0f;
+    int start = e->postBinStop[0] + 1;
+    int stop = e->postBinStop[1];
+    for (int k = start; k <= stop && k < (int)h; k++)
+        if (k >= 0)
+            e->postFac[k] = shelf;
 }
 
-/* Jump every smoothed value to what is currently requested (init, reset,
- * reconfigure): nothing glides from stale state. */
-static void snap_all(jadoo_t *e)
+static void process_block(jadoo_t *e, stft_ch_t *st)
 {
-    ramp_snap(&e->pre, requested_pre_linear(e));
-    ramp_snap(&e->post, requested_post_linear(e));
-    ramp_snap(&e->mbMix, requested_mb_mix(e));
-    ramp_snap(&e->mbAmt, requested_mb_amount(e));
-    mb_set_amount(e, e->mbAmt.cur);
-    mb_reset_filters(e);
-    e->mbRunning = e->mbMix.target > 0.0f;
+    const uint32_t n = e->block, h = e->hop;
+    float *re = e->re, *im = e->im;
+    const float *w = e->win;
+
+    for (uint32_t i = 0; i < n; i++)
+    {
+        re[i] = st->in[i] * w[i];
+        im[i] = 0.0f;
+    }
+    fft(e, re, im);
+
+    /* PreEQ: input gain */
+    if (!e->preUnity)
+    {
+        for (uint32_t k = 0; k < h; k++)
+        {
+            re[k] *= e->preFac[k];
+            im[k] *= e->preFac[k];
+        }
+    }
+
+    if (e->mbOn)
+    {
+        for (int b = 0; b < JADOO_MB_BANDS; b++)
+        {
+            const mbc_band_t *m = &e->band[b];
+            int hi = m->binStop;
+            if (hi > (int)n - 1)
+                hi = (int)n - 1;
+            if (m->binStart > hi || m->binStart < 0)
+                continue;
+            const float preLin = db_to_linear(m->preGainDb);
+            double sum = 0.0;
+            for (int k = m->binStart; k <= hi; k++)
+                sum += (double)re[k] * re[k] + (double)im[k] * im[k];
+            sum *= (double)preLin * preLin;
+            const float energy = (float)(my_sqrt(sum * 2.0) / ((double)n * e->windowRms));
+            const float prev = st->env[b];
+            const float theta = energy > prev ? m->thetaAtt : m->thetaRel;
+            float env = (1.0f - theta) * energy + theta * prev;
+            st->env[b] = env;
+            if (env < JADOO_MIN_ENVELOPE)
+                env = JADOO_MIN_ENVELOPE;
+            const float envDb = linear_to_db(env);
+
+            const float t = m->threshold, kn = m->knee;
+            float newDb = envDb;
+            if (envDb > t + kn * 0.5f)
+            {
+                newDb = envDb + (1.0f / m->ratio - 1.0f) * (envDb - t);
+            }
+            else if (envDb > t - kn * 0.5f)
+            {
+                const float tmp = envDb - t + kn * 0.5f;
+                newDb = envDb + (1.0f / m->ratio - 1.0f) * tmp * tmp / (kn * 0.5f * 4.0f);
+            }
+            else if (envDb < m->noiseGate)
+            {
+                newDb = m->noiseGate - m->expander * (m->noiseGate - envDb);
+            }
+            const float factor = db_to_linear(newDb - envDb) * db_to_linear(m->postGainDb);
+            for (int k = m->binStart; k <= hi && k <= (int)h; k++)
+            {
+                re[k] *= factor;
+                im[k] *= factor;
+            }
+        }
+        /* PostEQ */
+        for (uint32_t k = 0; k < h; k++)
+        {
+            re[k] *= e->postFac[k];
+            im[k] *= e->postFac[k];
+        }
+    }
+
+    /* output gain (the limiter stage's post gain) */
+    if (e->outGain != 1.0f)
+    {
+        for (uint32_t k = 0; k < h; k++)
+        {
+            re[k] *= e->outGain;
+            im[k] *= e->outGain;
+        }
+    }
+
+    /* real inverse: mirror the half spectrum, DC and Nyquist are real */
+    im[0] = 0.0f;
+    im[h] = 0.0f;
+    for (uint32_t k = 1; k < h; k++)
+    {
+        re[n - k] = re[k];
+        im[n - k] = -im[k];
+    }
+    /* inverse FFT through the swap trick: real part is imag(FFT(swap(X))) / N */
+    fft(e, im, re);
+    const float inv = 1.0f / (float)n;
+    for (uint32_t i = 0; i < n; i++)
+        re[i] = re[i] * inv * w[i];
+
+    for (uint32_t i = 0; i < h; i++)
+    {
+        st->ready[i] = st->tail[i] + re[i];
+        st->tail[i] = re[h + i];
+    }
 }
 
-static void reset_state(jadoo_t *e)
+/* ------------------------------------------------------------- process --- */
+static void process_core(jadoo_t *e, float *buf, size_t frames)
+{
+    const uint32_t ch = e->channelCount;
+    const uint32_t h = e->hop;
+
+    for (size_t f = 0; f < frames; f++)
+    {
+        float *fr = buf + f * ch;
+        for (uint32_t c = 0; c < ch; c++)
+        {
+            stft_ch_t *st = &e->ch[c];
+            const float out = st->ready[st->fill];
+            st->in[h + st->fill] = fr[c];
+            fr[c] = out;
+            if (++st->fill == h)
+            {
+                process_block(e, st);
+                memcpy(st->in, st->in + h, (size_t)h * sizeof(float));
+                st->fill = 0;
+            }
+        }
+    }
+}
+
+static void reset_params(jadoo_t *e)
 {
     atomic_store_explicit(&e->preBits, float_to_bits(0.0f), memory_order_relaxed);
     atomic_store_explicit(&e->postBits, float_to_bits(0.0f), memory_order_relaxed);
     atomic_store_explicit(&e->mbEnable, 0, memory_order_relaxed);
     atomic_store_explicit(&e->mbAmtBits, float_to_bits(0.5f), memory_order_relaxed);
     atomic_store_explicit(&e->bypass, 0, memory_order_relaxed);
-    mb_design(e);
-    snap_all(e);
+    e->pValid = 0;
+    if (e->configured)
+        stft_clear(e);
 }
 
-/* Called once per process() call: retarget the ramps if a request changed. */
-static void update_requests(jadoo_t *e)
-{
-    ramp_retarget(&e->pre, requested_pre_linear(e), ms_to_samples(e, JADOO_GAIN_RAMP_MS));
-    ramp_retarget(&e->post, requested_post_linear(e), ms_to_samples(e, JADOO_GAIN_RAMP_MS));
-    const float mixT = requested_mb_mix(e);
-    if (mixT > 0.0f && !e->mbRunning)
-    {
-        /* starting from silence: clean filters and the final amount, then fade in */
-        mb_reset_filters(e);
-        ramp_snap(&e->mbAmt, requested_mb_amount(e));
-        mb_set_amount(e, e->mbAmt.cur);
-        e->mbRunning = 1;
-    }
-    ramp_retarget(&e->mbMix, mixT, ms_to_samples(e, JADOO_MB_MIX_RAMP_MS));
-    ramp_retarget(&e->mbAmt, requested_mb_amount(e), ms_to_samples(e, JADOO_MB_AMT_RAMP_MS));
-}
-
-/* ------------------------------------------------------------- process --- */
-/* Smooth ceiling: identity up to JADOO_CLIP_START, then a rational curve that
- * reaches full scale only asymptotically. Continuous with slope 1 at the joint. */
-static inline float soft_ceiling(float x, uint32_t *hits)
-{
-    const float a = x < 0.0f ? -x : x;
-    if (a <= JADOO_CLIP_START)
-        return x;
-    (*hits)++;
-    const float span = 1.0f - JADOO_CLIP_START;
-    const float d = (a - JADOO_CLIP_START) / span;
-    const float y = JADOO_CLIP_START + span * (d / (1.0f + d));
-    return x < 0.0f ? -y : y;
-}
-
-static void process_core(jadoo_t *e, float *buf, size_t frames)
-{
-    const uint32_t ch = e->channelCount;
-    const uint32_t mbCh = ch < JADOO_MAX_MB_CH ? ch : JADOO_MAX_MB_CH;
-    uint32_t hits = 0;
-
-    for (size_t f = 0; f < frames; f++)
-    {
-        const float pre = ramp_next(&e->pre);
-        const float post = ramp_next(&e->post);
-        float mix = 0.0f;
-        if (e->mbRunning)
-        {
-            mix = ramp_next(&e->mbMix);
-            if (e->mbAmt.left)
-            {
-                mb_set_amount(e, ramp_next(&e->mbAmt));
-            }
-        }
-        float *fr = buf + f * ch;
-        for (uint32_t c = 0; c < ch; c++)
-        {
-            float x = fr[c] * pre;
-            if (e->mbRunning && c < mbCh)
-            {
-                mb_channel_t *m = &e->mb[c];
-                const double xd = (double)x;
-                double lo = biquad_run(&e->lp1, &m->st[MB_LO], xd);
-                lo = biquad_run(&e->lp1, &m->st[MB_LO + 1], lo);
-                double rest = biquad_run(&e->hp1, &m->st[MB_REST], xd);
-                rest = biquad_run(&e->hp1, &m->st[MB_REST + 1], rest);
-                double mid = biquad_run(&e->lp2, &m->st[MB_MID], rest);
-                mid = biquad_run(&e->lp2, &m->st[MB_MID + 1], mid);
-                double high = biquad_run(&e->hp2, &m->st[MB_HIGH], rest);
-                high = biquad_run(&e->hp2, &m->st[MB_HIGH + 1], high);
-                double la = biquad_run(&e->lp2, &m->st[MB_LOAP_LP], lo);
-                la = biquad_run(&e->lp2, &m->st[MB_LOAP_LP + 1], la);
-                double lb = biquad_run(&e->hp2, &m->st[MB_LOAP_HP], lo);
-                lb = biquad_run(&e->hp2, &m->st[MB_LOAP_HP + 1], lb);
-                const float mf = (float)mid;
-                /* level detector in dB, attack/release smoothing */
-                const float a = (mf < 0.0f ? -mf : mf) + 1e-9f;
-                const float lvl = 6.0205999f * fast_log2(a);
-                const float k = lvl > m->lvl ? e->mbAtk : e->mbRel;
-                m->lvl = k * m->lvl + (1.0f - k) * lvl;
-                /* soft-knee gain computer (ratio >= 1.1: reduction only) */
-                const float over = m->lvl - JADOO_MB_THRESHOLD_DB;
-                float gr;
-                if (2.0f * over < -JADOO_MB_KNEE_DB)
-                    gr = 0.0f;
-                else if (2.0f * over > JADOO_MB_KNEE_DB)
-                    gr = e->mbRatioK * over;
-                else
-                {
-                    const float t = over + 0.5f * JADOO_MB_KNEE_DB;
-                    gr = e->mbRatioK * t * t / (2.0f * JADOO_MB_KNEE_DB);
-                }
-                const float g = db_to_linear(gr) * e->mbStaticLin;
-                /* recombine with the gain on the mid band alone, then blend with
-                 * the untouched input by mix: the processed path is a phase-shifted
-                 * (all-pass) copy of the input, so switching to it must be a
-                 * crossfade, never a jump. mix 0 is the exact input. */
-                const float proc = (float)(la + lb + high) + g * mf;
-                x += mix * (proc - x);
-            }
-            x *= post;
-            fr[c] = soft_ceiling(x, &hits);
-        }
-    }
-    e->clipHits += hits;
-
-    if (e->mbRunning)
-    {
-        /* keep decaying filter tails out of the denormal range */
-        for (uint32_t c = 0; c < mbCh; c++)
-        {
-            biquad_s *s = e->mb[c].st;
-            for (int i = 0; i < MB_STATES; i++)
-            {
-                if (s[i].z1 < 1e-30 && s[i].z1 > -1e-30)
-                    s[i].z1 = 0.0;
-                if (s[i].z2 < 1e-30 && s[i].z2 > -1e-30)
-                    s[i].z2 = 0.0;
-            }
-        }
-        if (e->mbMix.left == 0 && e->mbMix.cur == 0.0f && e->mbMix.target == 0.0f)
-            e->mbRunning = 0;
-    }
-}
-
-static int chain_is_identity(const jadoo_t *e)
-{
-    return !e->mbRunning && ramp_settled_at(&e->pre, 1.0f) && ramp_settled_at(&e->post, 1.0f);
-}
 
 static inline int16_t sat16(float x)
 {
@@ -645,12 +805,17 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                               : (e->format == AUDIO_FORMAT_PCM_24_BIT_PACKED) ? 3u * e->channelCount
                                                                               : 4u * e->channelCount;
 
-    update_requests(e);
+    const int byp = atomic_load_explicit(&e->bypass, memory_order_relaxed) != 0;
+    if (byp && !e->wasBypass)
+        stft_clear(e); /* restart clean when processing resumes */
+    e->wasBypass = byp;
+    if (!byp)
+        refresh_params(e);
     e->processCalls++;
 
-    if (chain_is_identity(e) && !acc)
+    if (byp && !acc)
     {
-        /* nothing to do: bit-exact passthrough */
+        /* bypass: bit-exact passthrough */
         if (in->raw != out->raw)
             memcpy(out->raw, in->raw, frames * frameBytes);
     }
@@ -664,7 +829,8 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
             if (n > maxFrames)
                 n = maxFrames;
             load_chunk(e, in->raw, tmp, first, n);
-            process_core(e, tmp, n);
+            if (!byp)
+                process_core(e, tmp, n);
             store_chunk(e, out->raw, tmp, first, n, acc);
         }
     }
@@ -724,9 +890,10 @@ static int32_t do_set_config(jadoo_t *e, const effect_config_t *cfg)
     e->channelCount = ch;
     e->format = in->format;
     e->accessMode = out->accessMode;
-    e->configured = 1;
-    mb_design(e); /* sample rate may have changed: redo filters, restart cleanly */
-    snap_all(e);
+    int st = stft_configure(e);
+    if (st != 0)
+        return st;
+    e->wasBypass = 0;
     LOGI("config: %u Hz, %u ch, fmt %u, acc %u", e->sampleRate, e->channelCount,
          (unsigned)e->format, (unsigned)e->accessMode);
     return 0;
@@ -825,8 +992,11 @@ static int32_t do_get_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
     case JADOO_PARAM_MB_AMOUNT:
         v.f = bits_to_float(atomic_load_explicit(&e->mbAmtBits, memory_order_relaxed));
         break;
-    case JADOO_PARAM_CLIP_HITS:
-        v.i = (int32_t)e->clipHits;
+    case JADOO_PARAM_RESERVED:
+        v.i = 0;
+        break;
+    case JADOO_PARAM_BLOCK:
+        v.i = (int32_t)e->block;
         break;
     case JADOO_PARAM_BYPASS:
         v.i = atomic_load_explicit(&e->bypass, memory_order_relaxed);
@@ -871,7 +1041,7 @@ static int32_t fx_command(effect_handle_t self, uint32_t cmdCode, uint32_t cmdSi
     switch (cmdCode)
     {
     case EFFECT_CMD_INIT:
-        reset_state(e);
+        reset_params(e);
         reply_status(replySize, pReplyData, 0);
         return 0;
 
@@ -890,7 +1060,7 @@ static int32_t fx_command(effect_handle_t self, uint32_t cmdCode, uint32_t cmdSi
         return 0;
 
     case EFFECT_CMD_RESET:
-        snap_all(e);
+        stft_clear(e);
         reply_status(replySize, pReplyData, 0);
         return 0;
 
@@ -980,7 +1150,7 @@ static int32_t lib_create(const effect_uuid_t *uuid, int32_t sessionId, int32_t 
     if (e == NULL)
         return -ENOMEM;
     e->itfe = &jadoo_interface;
-    reset_state(e);
+    reset_params(e);
     *pEffect = (effect_handle_t)e;
     LOGI("create: session %d, io %d", (int)sessionId, (int)ioId);
     return 0;
@@ -991,6 +1161,7 @@ static int32_t lib_release(effect_handle_t handle)
     if (handle == NULL)
         return -EINVAL;
     LOGI("release");
+    stft_free((jadoo_t *)handle);
     free(handle);
     return 0;
 }

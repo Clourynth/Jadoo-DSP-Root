@@ -166,109 +166,165 @@ static effect_handle_t ready_float(uint32_t rate)
     return h;
 }
 
-static void test_gain_ramps(void)
+
+static int block_of(effect_handle_t h)
+{
+    int32_t v = 0;
+    get_param(h, 0x106, &v);
+    return v;
+}
+
+/* sample codec for the format tests: 1.0 = full scale */
+static size_t bps_of(uint8_t fmt) { return fmt == AUDIO_FORMAT_PCM_16_BIT ? 2 : fmt == AUDIO_FORMAT_PCM_24_BIT_PACKED ? 3 : 4; }
+static void enc(uint8_t fmt, void *dst, size_t i, double v)
+{
+    switch (fmt)
+    {
+    case AUDIO_FORMAT_PCM_16_BIT: ((int16_t *)dst)[i] = (int16_t)lrint(v * 32768.0); break;
+    case AUDIO_FORMAT_PCM_FLOAT: ((float *)dst)[i] = (float)v; break;
+    case AUDIO_FORMAT_PCM_32_BIT: ((int32_t *)dst)[i] = (int32_t)llrint(v * 2147483648.0); break;
+    case AUDIO_FORMAT_PCM_8_24_BIT: ((int32_t *)dst)[i] = (int32_t)lrint(v * 8388608.0); break;
+    default:
+    {
+        int32_t x = (int32_t)lrint(v * 8388608.0);
+        uint8_t *p = (uint8_t *)dst + i * 3;
+        p[0] = x & 0xFF; p[1] = (x >> 8) & 0xFF; p[2] = (x >> 16) & 0xFF;
+    }
+    }
+}
+static double dec(uint8_t fmt, const void *src, size_t i)
+{
+    switch (fmt)
+    {
+    case AUDIO_FORMAT_PCM_16_BIT: return ((const int16_t *)src)[i] / 32768.0;
+    case AUDIO_FORMAT_PCM_FLOAT: return ((const float *)src)[i];
+    case AUDIO_FORMAT_PCM_32_BIT: return ((const int32_t *)src)[i] / 2147483648.0;
+    case AUDIO_FORMAT_PCM_8_24_BIT: return ((const int32_t *)src)[i] / 8388608.0;
+    default:
+    {
+        const uint8_t *p = (const uint8_t *)src + i * 3;
+        int32_t x = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+        if (x & 0x800000) x -= 0x1000000;
+        return x / 8388608.0;
+    }
+    }
+}
+
+/* Runs a random signal through the effect in odd sized buffers and compares the
+ * output with the input delayed by one block, scaled by gain. Returns max error. */
+static double delay_error(effect_handle_t h, uint8_t fmt, uint32_t ch, double gain, size_t total, size_t *latency)
+{
+    const size_t N = (size_t)block_of(h);
+    *latency = N;
+    simple(h, EFFECT_CMD_RESET);
+    double *ref = (double *)malloc(total * ch * sizeof(double));
+    uint8_t *ibuf = (uint8_t *)malloc(total * ch * 4), *obuf = (uint8_t *)malloc(total * ch * 4);
+    uint32_t seed = 777;
+    /* band-limited noise (16 point average): DynamicsProcessing leaves the
+     * Nyquist bin out of its gain stages, so content there would not scale */
+    for (uint32_t c = 0; c < ch; c++)
+    {
+        double hist[16] = { 0 };
+        for (size_t f = 0; f < total; f++)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            hist[f % 16] = ((double)(seed >> 8) / 8388608.0 - 1.0) * 0.4;
+            double v = 0;
+            for (int j = 0; j < 16; j++) v += hist[j];
+            enc(fmt, ibuf, f * ch + c, v / 16.0);
+            ref[f * ch + c] = dec(fmt, ibuf, f * ch + c);
+        }
+    }
+    size_t pos = 0;
+    const size_t sizes[] = { 480, 1, 333, 1024, 7, 960 };
+    int k = 0;
+    while (pos < total)
+    {
+        size_t n = sizes[k++ % 6];
+        if (pos + n > total) n = total - pos;
+        run(h, ibuf + pos * ch * bps_of(fmt), obuf + pos * ch * bps_of(fmt), n);
+        pos += n;
+    }
+    double maxe = 0;
+    for (size_t f = N; f < total; f++)
+        for (uint32_t c = 0; c < ch; c++)
+        {
+            double e = fabs(dec(fmt, obuf, f * ch + c) - ref[(f - N) * ch + c] * gain);
+            if (e > maxe) maxe = e;
+        }
+    double pre = 0;
+    for (size_t f = 0; f < N; f++)
+        for (uint32_t c = 0; c < ch; c++)
+            if (fabs(dec(fmt, obuf, f * ch + c)) > pre) pre = fabs(dec(fmt, obuf, f * ch + c));
+    if (pre > 1e-5) maxe += 1.0; /* output must be silent for the first block */
+    free(ref); free(ibuf); free(obuf);
+    return maxe;
+}
+
+static void test_engine_basics(void)
+{
+    const uint32_t rates[] = { 8000, 22050, 44100, 48000, 96000, 192000 };
+    const int want[] = { 512, 1024, 2048, 2048, 4096, 8192 };
+    for (int r = 0; r < 6; r++)
+    {
+        effect_handle_t h = ready_float(rates[r]);
+        CHECK(block_of(h) == want[r], "[%u] block size %d, want %d", rates[r], block_of(h), want[r]);
+        AELI.release_effect(h);
+    }
+    /* identity: output is the input delayed by exactly one block, nothing else */
+    effect_handle_t h = ready_float(48000);
+    size_t lat;
+    double e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 1.0, 20000, &lat);
+    CHECK(e < 2e-6, "identity delay error %g (latency %zu)", e, lat);
+    AELI.release_effect(h);
+    h = ready_float(44100);
+    e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 1.0, 20000, &lat);
+    CHECK(e < 2e-6, "44.1k identity delay error %g", e);
+    AELI.release_effect(h);
+}
+
+static void test_gain(void)
 {
     effect_handle_t h = ready_float(48000);
-    enum { FR = 480 };
-    float in[FR * 2], out[FR * 2];
-    for (int i = 0; i < FR * 2; i++) in[i] = 0.5f;
-
-    CHECK(run(h, in, out, FR) == 0, "process while enabled returns 0");
-    CHECK(out[0] == 0.5f && out[FR * 2 - 1] == 0.5f, "untouched at defaults, bit exact");
-
-    /* pre gain -6 dB: monotonic 10 ms ramp to the target, channels identical */
-    CHECK(set_pre(h, -6.0f) == 0, "set pre");
-    float target = 0.5f * powf(10.0f, -6.0f / 20.0f);
-    float prev = 0.5f, maxstep = 0.0f;
-    int monotonic = 1;
-    run(h, in, out, FR);
-    for (int f = 0; f < FR; f++)
-    {
-        float v = out[f * 2];
-        if (v > prev + 1e-7f) monotonic = 0;
-        if (prev - v > maxstep) maxstep = prev - v;
-        prev = v;
-        CHECK(out[f * 2] == out[f * 2 + 1], "channels equal at frame %d", f);
-    }
-    CHECK(monotonic, "ramp is monotonic");
-    CHECK(maxstep < (0.5f - target) / 480.0f * 1.01f, "ramp too steep: %g", maxstep);
-    CHECK(near(out[(FR - 1) * 2], target, 1e-4f), "ramp end %f vs %f", out[(FR - 1) * 2], target);
-    run(h, in, out, FR);
-    CHECK(near(out[0], target, 1e-5f), "settled pre gain %f", out[0]);
-
-    /* post gain stacks on pre gain: -6 + 6 dB = unity again */
-    set_post(h, 6.0f);
-    for (int i = 0; i < 3; i++) run(h, in, out, FR);
-    CHECK(near(out[0], 0.5f, 2e-3f), "pre -6 post +6 -> %f", out[0]);
-    set_pre(h, 0.0f); set_post(h, 0.0f);
-    for (int i = 0; i < 3; i++) run(h, in, out, FR);
-    CHECK(out[0] == 0.5f && out[FR * 2 - 1] == 0.5f, "back to bit-exact passthrough");
-
-    /* retarget during a ramp starts from the current value, no jump */
-    set_pre(h, 12.0f);
-    run(h, in, out, 100);
-    float mid = out[99 * 2];
+    size_t lat;
+    CHECK(set_pre(h, 6.0206f) == 0, "set pre");
+    double e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 2.0, 20000, &lat);
+    CHECK(e < 1e-4, "pre +6.02 dB is x2: err %g", e);
     set_pre(h, -12.0f);
-    run(h, in, out, 10);
-    CHECK(fabsf(out[0] - mid) < 0.01f, "retarget continuity: %f -> %f", mid, out[0]);
+    e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 0.251189, 20000, &lat);
+    CHECK(e < 1e-4, "pre -12 dB: err %g", e);
+    set_pre(h, -6.0206f); set_post(h, 6.0206f);
+    e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 1.0, 20000, &lat);
+    CHECK(e < 1e-4, "pre -6 post +6 = unity: err %g", e);
+    set_pre(h, 0.0f); set_post(h, 9.5424f);
+    e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 3.0, 20000, &lat);
+    CHECK(e < 1e-4, "post +9.54 dB is x3: err %g", e);
+    /* no output clipper any more: gain above full scale passes through */
+    set_pre(h, 12.0f); set_post(h, 12.0f);
+    float in[960], out[960];
+    for (int i = 0; i < 960; i++) in[i] = 0.5f;
+    for (int k = 0; k < 20; k++) run(h, in, out, 480);
+    CHECK(out[958] > 7.0f, "no ceiling: +24 dB of 0.5 -> %f", out[958]);
+    set_pre(h, 0.0f); set_post(h, 0.0f);
 
-    /* clamping, NaN */
     float g = 0;
     set_pre(h, 99.0f);
     CHECK(get_param(h, 0x10, &g) == 0 && near(g, 12.0f, 1e-6f), "pre clamps high %f", g);
     set_post(h, -99.0f);
     CHECK(get_param(h, 0x11, &g) == 0 && near(g, -12.0f, 1e-6f), "post clamps low %f", g);
     CHECK(set_pre(h, NAN) == -EINVAL, "NaN pre rejected");
-    CHECK(get_param(h, 0x10, &g) == 0 && near(g, 12.0f, 1e-6f), "pre unchanged after NaN");
+    set_pre(h, 6.0f);
 
-    /* bypass forces unity without touching stored values */
+    /* bypass: bit exact and immediate, values kept */
     CHECK(set_i(h, 2, 1) == 0, "bypass on");
-    for (int i = 0; i < 5; i++) run(h, in, out, FR);
-    CHECK(out[0] == 0.5f && out[FR * 2 - 1] == 0.5f, "bypass bit exact");
-    CHECK(get_param(h, 0x10, &g) == 0 && near(g, 12.0f, 1e-6f), "pre kept during bypass");
+    for (int i = 0; i < 960; i++) in[i] = 0.01f * (float)((i * 7) % 13 - 6);
+    run(h, in, out, 480);
+    CHECK(memcmp(in, out, sizeof in) == 0, "bypass bit exact, no latency");
+    CHECK(get_param(h, 0x10, &g) == 0 && near(g, 6.0f, 1e-6f), "pre kept during bypass");
     CHECK(set_i(h, 2, 0) == 0, "bypass off");
-    set_pre(h, 0.0f); set_post(h, 0.0f);
-
+    set_pre(h, 0.0f);
     CHECK(simple(h, EFFECT_CMD_DISABLE) == 0, "DISABLE");
-    CHECK(run(h, in, out, FR) == -ENODATA, "disabled -> -ENODATA");
-    AELI.release_effect(h);
-}
-
-static void test_safety_ceiling(void)
-{
-    effect_handle_t h = ready_float(48000);
-    float in[480 * 2], out[480 * 2];
-    set_pre(h, 12.0f);
-    for (int i = 0; i < 480 * 2; i++) in[i] = (i / 2) % 2 ? 0.9f : -2.0f;
-    float peak = 0;
-    for (int k = 0; k < 10; k++)
-    {
-        run(h, in, out, 480);
-        for (int i = 0; i < 960; i++) { CHECK(out[i] == out[i], "no NaN"); if (fabsf(out[i]) > peak) peak = fabsf(out[i]); }
-    }
-    CHECK(peak <= 1.0f, "ceiling holds, peak %f", peak);
-    int32_t hits = 0;
-    CHECK(get_param(h, 0x105, &hits) == 0 && hits > 0, "clip hits counted: %d", hits);
-
-    /* below the ceiling the curve is identity: +6 dB on 0.4 -> 0.798 */
-    set_pre(h, 6.0206f);
-    for (int i = 0; i < 480 * 2; i++) in[i] = 0.4f;
-    for (int k = 0; k < 3; k++) run(h, in, out, 480);
-    CHECK(near(out[900], 0.7999f, 2e-3f), "below ceiling untouched: %f", out[900]);
-
-    /* smooth near the joint: output never decreases as input rises */
-    set_pre(h, 0.1f); /* not exactly unity, so the chain (and its ceiling) is active */
-    for (int k = 0; k < 3; k++) run(h, in, out, 480);
-    float last = -1;
-    int mono = 1;
-    for (float x = 0.90f; x <= 4.0f; x += 0.01f)
-    {
-        float a[2] = { x, x }, o[2];
-        run(h, a, o, 1);
-        if (o[0] < last) mono = 0;
-        last = o[0];
-    }
-    CHECK(mono && last <= 1.0f, "ceiling monotonic, ends %f", last);
+    CHECK(run(h, in, out, 480) == -ENODATA, "disabled -> -ENODATA");
     AELI.release_effect(h);
 }
 
@@ -277,79 +333,54 @@ static void test_mobile_bass_response(void)
     const uint32_t rates[] = { 44100, 48000, 96000 };
     for (int r = 0; r < 3; r++)
     {
-        uint32_t rate = rates[r];
+        const uint32_t rate = rates[r];
         effect_handle_t h = ready_float(rate);
+        const double N = block_of(h);
+        const double f164 = 7.0 * rate / N; /* bin centre inside the leveler band */
         set_i(h, 0x20, 1);
         set_f(h, 0x21, 1.0f);
 
-        /* quiet signal: far below the -16 dB threshold, so the compressor is idle
-         * and the response is the static lift of 6 + 2.5 dB inside 90-300 Hz */
-        double g164 = sine_gain_db(h, 164.0, 0.01, 2.0, rate);
-        CHECK(g164 > 7.2 && g164 < 8.0, "[%u] 164 Hz at amount 1: %+.2f dB (want ~+7.6: 8.5 dB nominal minus crossover overlap)", rate, g164);
-        double g1k = sine_gain_db(h, 1000.0, 0.01, 1.0, rate);
-        CHECK(fabs(g1k) < 0.3, "[%u] 1 kHz unaffected: %+.3f dB", rate, g1k);
-        double g4k = sine_gain_db(h, 4000.0, 0.01, 1.0, rate);
-        CHECK(fabs(g4k) < 0.05, "[%u] 4 kHz unaffected: %+.3f dB", rate, g4k);
-        double g40 = sine_gain_db(h, 40.0, 0.01, 2.0, rate);
-        CHECK(fabs(g40) < 1.0, "[%u] 40 Hz not boosted: %+.3f dB", rate, g40);
+        /* quiet: compressor idle, response is makeup 6 dB + PostEQ 2.5 dB */
+        double g = sine_gain_db(h, f164, 0.01, 3.0, rate);
+        CHECK(fabs(g - 8.5) < 0.15, "[%u] amount 1, bin 7 (%.1f Hz): %+.3f dB, want +8.5", rate, f164, g);
+        g = sine_gain_db(h, 1000.0, 0.01, 2.0, rate);
+        CHECK(fabs(g) < 0.1, "[%u] 1 kHz unaffected: %+.3f", rate, g);
+        g = sine_gain_db(h, 4000.0, 0.01, 2.0, rate);
+        CHECK(fabs(g) < 0.1, "[%u] 4 kHz unaffected: %+.3f", rate, g);
+        g = sine_gain_db(h, 30.0, 0.01, 2.0, rate);
+        CHECK(fabs(g) < 0.1, "[%u] 30 Hz unaffected: %+.3f", rate, g);
 
-        /* amount scales the lift */
+        /* compression: envelope = 0.8165 * A, threshold -16 dB, knee 8, ratio 1.3 */
+        g = sine_gain_db(h, f164, 0.5, 4.0, rate);
+        const double env = 20.0 * log10(0.8165 * 0.5);
+        const double gr = (1.0 / 1.3 - 1.0) * (env + 16.0);
+        CHECK(fabs(g - (8.5 + gr)) < 0.4, "[%u] A=0.5: %+.3f dB, formula %+.3f", rate, g, 8.5 + gr);
+
         set_f(h, 0x21, 0.5f);
-        double g164h = sine_gain_db(h, 164.0, 0.01, 2.0, rate);
-        CHECK(g164h > 3.4 && g164h < 4.0, "[%u] 164 Hz at amount 0.5: %+.2f dB (want ~+3.7)", rate, g164h);
+        g = sine_gain_db(h, f164, 0.01, 3.0, rate);
+        CHECK(fabs(g - 4.25) < 0.15, "[%u] amount 0.5: %+.3f dB, want +4.25", rate, g);
         set_f(h, 0x21, 0.0f);
-        double g0 = sine_gain_db(h, 164.0, 0.01, 2.0, rate);
-        CHECK(fabs(g0) < 0.02, "[%u] amount 0 is transparent: %+.4f dB", rate, g0);
+        g = sine_gain_db(h, f164, 0.01, 3.0, rate);
+        CHECK(fabs(g) < 0.05, "[%u] amount 0 quiet: %+.4f", rate, g);
 
-        /* louder in-band signal gets compressed a little: -14 dBFS, amount 1 */
-        set_f(h, 0x21, 1.0f);
-        double gl = sine_gain_db(h, 164.0, 0.2, 3.0, rate);
-        CHECK(gl > 7.0 && gl < 8.0, "[%u] -14 dBFS in band: %+.2f dB (want ~+7.6)", rate, gl);
-        double gloud = sine_gain_db(h, 164.0, 0.35, 3.0, rate);
-        CHECK(gloud < gl - 0.2 && gloud > 5.0, "[%u] louder band is compressed more: %+.2f vs %+.2f", rate, gloud, gl);
-
-        /* switching it off returns to bit-exact passthrough */
+        /* off again: pure delay, flat */
         set_i(h, 0x20, 0);
-        float in[480 * 2], out[480 * 2];
-        for (int i = 0; i < 960; i++) in[i] = 0.01f * (float)((i * 7) % 13 - 6);
-        for (int k = 0; k < 12; k++) run(h, in, out, 480);
-        CHECK(memcmp(in, out, sizeof in) == 0, "[%u] off -> bit exact", rate);
+        size_t lat;
+        double e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 1.0, 30000, &lat);
+        CHECK(e < 2e-6, "[%u] off -> identity delay error %g", rate, e);
         AELI.release_effect(h);
     }
 }
 
 static void test_mobile_bass_behaviour(void)
 {
-    /* enabling mid-stream must not click */
+    float in[960], out[960];
+    double idx = 0, w = 2.0 * PI * 164.0625 / 48000.0;
     effect_handle_t h = ready_float(48000);
-    float in[480 * 2], out[480 * 2];
-    double idx = 0, A = 0.1, w = 2.0 * PI * 164.0 / 48000.0;
-    float prev = 0, maxd = 0;
-    for (int blk = 0; blk < 40; blk++)
-    {
-        if (blk == 10) { set_i(h, 0x20, 1); set_f(h, 0x21, 1.0f); }
-        for (int i = 0; i < 480; i++) { in[i * 2] = in[i * 2 + 1] = (float)(A * sin(w * idx)); idx += 1; }
-        run(h, in, out, 480);
-        for (int i = 0; i < 480; i++) { float d = fabsf(out[i * 2] - prev); if (blk >= 1 && d > maxd) maxd = d; prev = out[i * 2]; }
-    }
-    double maxstep = A * 2.8 * w * 1.1; /* fully boosted sine's steepest slope, 10% margin */
-    CHECK(maxd < maxstep, "no click on enable: max step %g (limit %g)", maxd, maxstep);
-
-    /* disabling must not click either */
-    maxd = 0;
-    set_i(h, 0x20, 0);
-    for (int blk = 0; blk < 20; blk++)
-    {
-        for (int i = 0; i < 480; i++) { in[i * 2] = in[i * 2 + 1] = (float)(A * sin(w * idx)); idx += 1; }
-        run(h, in, out, 480);
-        for (int i = 0; i < 480; i++) { float d = fabsf(out[i * 2] - prev); if (d > maxd) maxd = d; prev = out[i * 2]; }
-    }
-    CHECK(maxd < maxstep, "no click on disable: max step %g", maxd);
-
-    /* channels are independent: left only in, right stays silent */
     set_i(h, 0x20, 1);
+    /* channels are independent: left only in, right stays exactly silent */
     int silent = 1;
-    for (int blk = 0; blk < 30; blk++)
+    for (int blk = 0; blk < 80; blk++)
     {
         for (int i = 0; i < 480; i++) { in[i * 2] = (float)(0.1 * sin(w * idx)); in[i * 2 + 1] = 0; idx += 1; }
         run(h, in, out, 480);
@@ -358,18 +389,14 @@ static void test_mobile_bass_behaviour(void)
     CHECK(silent, "right channel stays silent when only left plays");
     AELI.release_effect(h);
 
-    /* stability: loud noise at several rates and amounts stays finite and below 1 */
+    /* stability at many rates, loud noise, everything maxed */
     const uint32_t rates[] = { 8000, 16000, 44100, 48000, 192000 };
     uint32_t seed = 12345;
     for (int r = 0; r < 5; r++)
     {
         h = ready_float(rates[r]);
-        set_i(h, 0x20, 1);
-        set_f(h, 0x21, 1.0f);
-        set_pre(h, 12.0f);
-        set_post(h, 12.0f);
+        set_i(h, 0x20, 1); set_f(h, 0x21, 1.0f); set_pre(h, 12.0f); set_post(h, 12.0f);
         int ok = 1;
-        float peak = 0;
         for (int blk = 0; blk < 400; blk++)
         {
             for (int i = 0; i < 960; i++)
@@ -378,76 +405,43 @@ static void test_mobile_bass_behaviour(void)
                 in[i] = ((float)(seed >> 8) / 8388608.0f - 1.0f) * 0.8f;
             }
             run(h, in, out, 480);
-            for (int i = 0; i < 960; i++)
-            {
-                if (!(out[i] == out[i]) || fabsf(out[i]) > 1.0f) ok = 0;
-                if (fabsf(out[i]) > peak) peak = fabsf(out[i]);
-            }
+            for (int i = 0; i < 960; i++) if (!(out[i] == out[i]) || fabsf(out[i]) > 1000.0f) ok = 0;
         }
-        CHECK(ok, "[%u] noise stress finite and bounded (peak %f)", rates[r], peak);
+        CHECK(ok, "[%u] noise stress finite and bounded", rates[r]);
         AELI.release_effect(h);
     }
 
-    /* long silence after loud input: filter tails decay, nothing denormal or stuck */
+    /* silence after loud input decays to nothing */
     h = ready_float(48000);
     set_i(h, 0x20, 1); set_f(h, 0x21, 1.0f);
     for (int i = 0; i < 960; i++) in[i] = 0.5f;
-    run(h, in, out, 480);
+    for (int k = 0; k < 20; k++) run(h, in, out, 480);
     memset(in, 0, sizeof in);
     float tail = 1;
-    for (int blk = 0; blk < 2000; blk++) { run(h, in, out, 480); tail = fabsf(out[958]); }
+    for (int blk = 0; blk < 200; blk++) { run(h, in, out, 480); tail = fabsf(out[958]); }
     CHECK(tail < 1e-6f, "tail decays to silence: %g", tail);
     AELI.release_effect(h);
 }
 
 static void test_formats(void)
 {
+    const uint8_t fmts[] = { AUDIO_FORMAT_PCM_16_BIT, AUDIO_FORMAT_PCM_FLOAT, AUDIO_FORMAT_PCM_32_BIT,
+                             AUDIO_FORMAT_PCM_8_24_BIT, AUDIO_FORMAT_PCM_24_BIT_PACKED };
+    const double tol[] = { 1.0 / 16384, 2e-6, 1e-6, 1e-6, 1e-6 };
+    for (int i = 0; i < 5; i++)
+    {
+        effect_handle_t h = make_effect();
+        simple(h, EFFECT_CMD_ENABLE);
+        CHECK(configure(h, 48000, STEREO, fmts[i], EFFECT_BUFFER_ACCESS_WRITE) == 0, "config fmt %u", fmts[i]);
+        size_t lat;
+        double e = delay_error(h, fmts[i], 2, 1.0, 12000, &lat);
+        CHECK(e < tol[i], "fmt %u unity error %g", fmts[i], e);
+        set_pre(h, 6.0206f);
+        e = delay_error(h, fmts[i], 2, 2.0, 12000, &lat);
+        CHECK(e < tol[i] * 4 + 1e-4, "fmt %u +6 dB error %g", fmts[i], e);
+        AELI.release_effect(h);
+    }
     effect_handle_t h = make_effect();
-    simple(h, EFFECT_CMD_ENABLE);
-
-    /* int16: defaults lossless, boost saturates cleanly, ceiling keeps it in range */
-    CHECK(configure(h, 44100, STEREO, AUDIO_FORMAT_PCM_16_BIT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config s16");
-    int16_t a[8] = { 0, 1, -1, 12345, -12345, 32767, -32768, 100 }, b[8];
-    run(h, a, b, 4);
-    CHECK(memcmp(a, b, sizeof a) == 0, "s16 unity lossless");
-    set_pre(h, 6.0206f);
-    for (int i = 0; i < 400; i++) run(h, a, b, 4);
-    CHECK(b[3] > 24000 && b[3] < 24800, "s16 +6 dB of 12345 -> %d", b[3]);
-    CHECK(b[5] > 32000 && b[5] <= 32767 && b[6] < -32000 && b[6] >= -32768, "s16 near full scale stays in range: %d %d", b[5], b[6]);
-    CHECK(b[0] == 0 && b[1] == 2 && b[2] == -2, "s16 small values: %d %d %d", b[0], b[1], b[2]);
-
-    /* int32 and 8.24 */
-    set_pre(h, 0.0f);
-    CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_32_BIT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config s32");
-    int32_t c[4] = { INT32_MAX, INT32_MIN, 123456789, -987654321 }, d[4];
-    for (int i = 0; i < 400; i++) run(h, c, d, 2);
-    CHECK(memcmp(c, d, sizeof c) == 0, "s32 unity lossless");
-    set_pre(h, 6.0206f);
-    for (int i = 0; i < 400; i++) run(h, c, d, 2);
-    CHECK(d[0] > 2140000000 && d[1] < -2140000000, "s32 full scale stays in range %d %d", d[0], d[1]);
-    CHECK(llabs((long long)d[2] - 246913578LL) < 4000, "s32 +6 dB, got %d", d[2]);
-    CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_8_24_BIT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config 8.24");
-    set_pre(h, 0.0f);
-    int32_t e824[2] = { 1 << 21, -(1 << 21) }, o824[2];
-    for (int i = 0; i < 1000; i++) run(h, e824, o824, 1);
-    CHECK(o824[0] == (1 << 21), "8.24 unity lossless %d", o824[0]);
-    set_pre(h, 6.0206f);
-    for (int i = 0; i < 1000; i++) run(h, e824, o824, 1);
-    CHECK(llabs((long long)o824[0] - (1LL << 22)) < (1 << 12), "8.24 +6 dB, got %d", o824[0]);
-
-    /* packed 24 */
-    set_pre(h, 0.0f);
-    CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_24_BIT_PACKED, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config p24");
-    uint8_t p[12] = { 0x01, 0x02, 0x03, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0x7F }, q[12];
-    for (int i = 0; i < 600; i++) run(h, p, q, 2);
-    CHECK(memcmp(p, q, sizeof p) == 0, "p24 unity lossless");
-    set_pre(h, 6.0206f);
-    for (int i = 0; i < 600; i++) run(h, p, q, 2);
-    int32_t lo = (int32_t)((uint32_t)q[6] | ((uint32_t)q[7] << 8) | ((uint32_t)q[8] << 16)); if (lo & 0x800000) lo -= 0x1000000;
-    int32_t hi = (int32_t)((uint32_t)q[9] | ((uint32_t)q[10] << 8) | ((uint32_t)q[11] << 16)); if (hi & 0x800000) hi -= 0x1000000;
-    CHECK(lo < -8300000 && lo >= -8388608 && hi > 8300000 && hi <= 8388607, "p24 near full scale stays in range %d %d", lo, hi);
-
-    /* unsupported or mismatched configurations are refused, not mangled */
     CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_8_BIT, EFFECT_BUFFER_ACCESS_WRITE) == -EINVAL, "8 bit refused");
     effect_config_t cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -464,57 +458,37 @@ static void test_accumulate_inplace_channels(void)
 {
     effect_handle_t h = make_effect();
     simple(h, EFFECT_CMD_ENABLE);
-
     CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_ACCUMULATE) == 0, "config accumulate");
-    float in[4] = { 0.5f, 0.5f, -0.25f, 0.25f }, out[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
-    run(h, in, out, 2);
-    CHECK(near(out[0], 0.75f, 1e-6f) && near(out[2], 0.0f, 1e-6f), "accumulate adds: %f %f", out[0], out[2]);
-    int16_t si[4] = { 1000, -1000, 500, 0 }, so[4] = { 100, 100, 100, 100 };
-    CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_16_BIT, EFFECT_BUFFER_ACCESS_ACCUMULATE) == 0, "config s16 accumulate");
-    run(h, si, so, 2);
-    CHECK(so[0] == 1100 && so[1] == -900 && so[2] == 600 && so[3] == 100, "s16 accumulate: %d %d %d %d", so[0], so[1], so[2], so[3]);
+    static float in[2 * 5000], out[2 * 5000];
+    for (int i = 0; i < 2 * 5000; i++) { in[i] = 0.5f; out[i] = 0.25f; }
+    run(h, in, out, 5000);
+    CHECK(near(out[0], 0.25f, 1e-6f) && near(out[2 * 2000], 0.25f, 1e-6f), "accumulate: latency part untouched");
+    CHECK(near(out[2 * 4990], 0.75f, 1e-4f), "accumulate adds after latency: %f", out[2 * 4990]);
 
     CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config write");
-    float buf[4] = { 0.1f, 0.2f, 0.3f, 0.4f };
-    run(h, buf, buf, 2);
-    CHECK(buf[0] == 0.1f && buf[3] == 0.4f, "in-place unity");
     set_pre(h, -12.0f);
-    float big[2 * 4800], bigo[2 * 4800];
-    for (int i = 0; i < 2 * 4800; i++) big[i] = 0.5f;
-    run(h, big, big, 4800);
-    CHECK(near(big[2 * 4800 - 1], 0.5f * 0.25119f, 1e-4f), "in-place gain, got %f", big[2 * 4800 - 1]);
+    for (int i = 0; i < 2 * 5000; i++) in[i] = 0.5f;
+    run(h, in, in, 5000); /* in place */
+    CHECK(near(in[2 * 4999], 0.5f * 0.25119f, 1e-4f), "in-place gain, got %f", in[2 * 4999]);
 
-    /* large buffers go through the chunked path unchanged in length */
-    set_pre(h, 0.0f);
-    static float huge[2 * 20000], huge_o[2 * 20000];
-    for (int i = 0; i < 2 * 20000; i++) huge[i] = 0.001f * (float)((i * 31) % 17 - 8);
-    run(h, huge, huge_o, 20000);
-    run(h, huge, huge_o, 20000);
-    CHECK(memcmp(huge, huge_o, sizeof huge) == 0, "large buffer passthrough");
-    set_pre(h, -6.0206f);
-    for (int k = 0; k < 4; k++) run(h, huge, huge_o, 20000);
-    CHECK(near(huge_o[2 * 20000 - 3], huge[2 * 20000 - 3] * 0.5f, 1e-4f), "large buffer gain across chunk boundaries");
-
-    /* mono, 5.1 and a 12 channel layout (only the first 8 get Mobile Bass) */
     CHECK(configure(h, 48000, 0x4u, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config mono");
-    set_pre(h, -12.0f);
-    float m[100]; for (int i = 0; i < 100; i++) m[i] = 0.5f;
-    for (int k = 0; k < 10; k++) run(h, m, bigo, 100);
-    CHECK(near(bigo[99], 0.5f * 0.25119f, 1e-3f), "mono processed");
+    for (int i = 0; i < 5000; i++) in[i] = 0.5f;
+    run(h, in, out, 5000);
+    CHECK(near(out[4999], 0.5f * 0.25119f, 1e-4f), "mono processed");
     CHECK(configure(h, 48000, FIVE_ONE, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config 5.1");
     int32_t chans = 0;
     CHECK(get_param(h, 0x102, &chans) == 0 && chans == 6, "5.1 channel count %d", chans);
-    static float s[12 * 3000], so12[12 * 3000];
-    for (int i = 0; i < 6 * 3000; i++) s[i] = 0.5f;
-    run(h, s, so12, 3000);
-    int ok = 1; for (int c = 0; c < 6; c++) ok &= near(so12[6 * 2999 + c], 0.5f * 0.25119f, 1e-3f);
+    static float s[12 * 5000], so[12 * 5000];
+    for (int i = 0; i < 6 * 5000; i++) s[i] = 0.5f;
+    run(h, s, so, 5000);
+    int ok = 1; for (int c = 0; c < 6; c++) ok &= near(so[6 * 4999 + c], 0.5f * 0.25119f, 1e-4f);
     CHECK(ok, "5.1 all channels gained");
     set_i(h, 0x20, 1);
     CHECK(configure(h, 48000, 0xFFFu, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config 12 channels");
-    for (int i = 0; i < 12 * 3000; i++) s[i] = 0.2f * (float)sin(0.05 * (i / 12));
-    for (int k = 0; k < 5; k++) run(h, s, so12, 3000);
-    ok = 1; for (int i = 0; i < 12 * 3000; i++) ok &= (so12[i] == so12[i]) && fabsf(so12[i]) <= 1.0f;
-    CHECK(ok, "12 channels finite and bounded");
+    for (int i = 0; i < 12 * 5000; i++) s[i] = 0.2f * (float)sin(0.05 * (i / 12));
+    run(h, s, so, 5000);
+    ok = 1; for (int i = 0; i < 12 * 5000; i++) ok &= (so[i] == so[i]) && fabsf(so[i]) < 10.0f;
+    CHECK(ok, "12 channels finite");
     AELI.release_effect(h);
 }
 
@@ -524,7 +498,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 2, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 3, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -586,8 +560,8 @@ static void test_protocol_robustness(void)
 int main(void)
 {
     test_descriptor();
-    test_gain_ramps();
-    test_safety_ceiling();
+    test_engine_basics();
+    test_gain();
     test_mobile_bass_response();
     test_mobile_bass_behaviour();
     test_formats();
