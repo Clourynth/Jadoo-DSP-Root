@@ -2335,6 +2335,139 @@ class DspEngine {
         }
     }
 
+    // ── Library mode planning ───────────────────────────────────────────
+    // The native effect takes the same band plans attach() builds for the
+    // DynamicsProcessing, as plain tables. Nothing here touches a DP.
+
+    /** What the native effect was last given: everything the dashboard curve needs. */
+    class LibraryState(
+        val preLeftDb: FloatArray,
+        val preRightDb: FloatArray,
+        val mbc: List<MbcBandSpec>,
+        /** 4 x (cutoff, gain) or null when the PostEQ is unused. */
+        val postEq: FloatArray?,
+        val broadbandDb: Float
+    )
+
+    @Volatile var libraryState: LibraryState? = null
+
+    /** The MBC plan attach() would write: the Bluetooth plan on a precise Bluetooth route, else the wired one. */
+    internal fun libraryMbcPlan(
+        bluetoothPlan: Boolean,
+        hiResEnabled: Boolean,
+        dbfbMode: DbfbMode,
+        hdrDynamicsEnabled: Boolean,
+        hdrMode: HdrMode,
+        analogBassEnabled: Boolean,
+        voicing: AnalogBassVoicing,
+        mobileBassEnabled: Boolean,
+        mobileBassIntensity: Float,
+        harmonicExciterEnabled: Boolean,
+        harmonicExciterIntensity: Float,
+        bassExtension: Float,
+        trebleExtension: Float,
+        mobileBassExtension: Float,
+        hdrRestorationThreshold: Float,
+        hdrRestorationKnee: Float,
+        hdrRestorationExpanderRatio: Float,
+        sbcConditioningEnabled: Boolean,
+        sbcCrestCutoffHz: Float,
+        preEqLeftDb: FloatArray,
+        preEqRightDb: FloatArray
+    ): List<MbcBandSpec> =
+        if (bluetoothPlan) planBluetoothMbc(
+            hiResEnabled, dbfbMode, analogBassEnabled, voicing,
+            harmonicExciterEnabled, harmonicExciterIntensity, bassExtension, trebleExtension,
+            preEqLeftDb, preEqRightDb,
+            if (sbcConditioningEnabled) sbcCrestCutoffHz else null,
+            hdrDynamicsEnabled && hdrMode == HdrMode.Pure
+        ) else planMbc(
+            hiResEnabled, dbfbMode, hdrDynamicsEnabled, hdrMode, analogBassEnabled,
+            voicing.drive, voicing.warmth, analogBassDrift = voicing.drift,
+            mobileBassEnabled = mobileBassEnabled, mobileBassIntensity = mobileBassIntensity,
+            harmonicExciterEnabled = harmonicExciterEnabled, harmonicExciterIntensity = harmonicExciterIntensity,
+            bassExtension = bassExtension, trebleExtension = trebleExtension,
+            mobileBassExtension = mobileBassExtension,
+            hdrRestorationThreshold = hdrRestorationThreshold, hdrRestorationKnee = hdrRestorationKnee,
+            hdrRestorationExpanderRatio = hdrRestorationExpanderRatio,
+            sbcConditioningEnabled = sbcConditioningEnabled, sbcCrestCutoffHz = sbcCrestCutoffHz
+        )
+
+    /**
+     * The PostEQ attach() writes, flattened as 4 x (cutoff, gain); null when
+     * neither Analog Bass nor Mobile Bass uses it. Mobile Bass's shape wins
+     * when both are on, as in attach().
+     */
+    internal fun libraryPostEq(
+        analogBassEnabled: Boolean,
+        mobileBassEnabled: Boolean,
+        mobileBassIntensity: Float,
+        voicing: AnalogBassVoicing,
+        bassExtension: Float
+    ): FloatArray? {
+        if (!analogBassEnabled && !mobileBassEnabled) return null
+        val eq = DynamicsProcessing.Eq(true, true, 4)
+        if (mobileBassEnabled) configureMobileBassPostEq(eq, mobileBassIntensity)
+        else configureAnalogBassPostEq(eq, voicing.pultecFreqIndex, voicing.pultecBoost, voicing.pultecCut, voicing.warmth, bassExtension)
+        val out = FloatArray(8)
+        for (i in 0 until 4) {
+            out[i * 2] = eq.getBand(i).cutoffFrequency
+            out[i * 2 + 1] = eq.getBand(i).gain
+        }
+        return out
+    }
+
+    /**
+     * Tube Warmth's saturation in library mode: the same LoudnessEnhancer on
+     * the global mix, 0-4 dB. Returns true when the enhancer was newly
+     * created, so the caller can re-seat the native effect behind it (the
+     * enhancer must come before the limiter, as in attach()).
+     */
+    fun applyLibraryTube(enabled: Boolean, intensity: Float): Boolean = synchronized(this) {
+        val wasThere = loudnessEnhancer != null
+        if (enabled && loudnessEnhancerUnavailable) return@synchronized false
+        configureTubeWarmthSaturation(0, enabled, intensity)
+        enabled && !wasThere && loudnessEnhancer != null
+    }
+
+    /** The enhancer's gain in dB while it is running, else 0. */
+    fun libraryTubeGainDb(): Float = synchronized(this) {
+        loudnessEnhancer?.takeIf { it.enabled }?.let { it.targetGain / 100f } ?: 0f
+    }
+
+    val tubeEnhancerFailed: Boolean get() = loudnessEnhancerUnavailable
+
+    /**
+     * Dashboard curve for library mode: the same bin-by-bin sum as
+     * [staticResponseDb], built from what the native effect was given.
+     */
+    fun libraryResponseDb(freqsHz: FloatArray, sampleRateHz: Int): FloatArray? {
+        val st = libraryState ?: return null
+        return try {
+            val block = DpResponse.blockSize(sampleRateHz)
+            val sum = FloatArray(freqsHz.size)
+            for (ch in 0..1) {
+                val bins = FloatArray(block / 2 + 1) { st.broadbandDb }
+                val pre = if (ch == 0) st.preLeftDb else st.preRightDb
+                DpResponse.addBandSteps(bins, EqBands.count,
+                    { EqBands.cutoffFrequencies[it] }, { pre.getOrElse(it) { 0f } }, { true },
+                    block, sampleRateHz)
+                DpResponse.addBandSteps(bins, st.mbc.size,
+                    { st.mbc[it].cutoffFrequency }, { st.mbc[it].postGain }, { true },
+                    block, sampleRateHz)
+                val pe = st.postEq
+                if (pe != null) DpResponse.addBandSteps(bins, 4,
+                    { pe[it * 2] }, { pe[it * 2 + 1] }, { true }, block, sampleRateHz)
+                val sampled = DpResponse.sample(bins, freqsHz, block, sampleRateHz)
+                for (i in sum.indices) sum[i] += sampled[i] / 2f
+            }
+            DpResponse.smoothed(sum, freqsHz)
+        } catch (e: Exception) {
+            Log.w("DspEngine", "Library response failed: ${e.message}")
+            null
+        }
+    }
+
     /** Releases only the DP handle (not Tube Warmth's enhancer) — see attach(). */
     private fun releaseDynamicsProcessingOnly() {
         try {

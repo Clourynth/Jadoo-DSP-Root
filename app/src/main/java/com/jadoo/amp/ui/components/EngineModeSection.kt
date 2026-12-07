@@ -26,10 +26,17 @@ fun EngineModeSection() {
     LaunchedEffect(Unit) { EngineMode.load(context) }
 
     val library = mode == ProcessingMode.Library
+    // Find the module without the power switch: ask the audio server for it.
+    LaunchedEffect(library) {
+        if (library && !NativeEngine.state.value.created) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NativeEngine.probe() }
+        }
+    }
     val subtitle = when {
         !library -> stringResource(R.string.dash_engine_off)
         native.outdatedModule -> stringResource(R.string.dash_engine_on_outdated)
         native.created -> stringResource(R.string.dash_engine_on_ok)
+        native.available -> stringResource(R.string.dash_engine_on_ready)
         else -> stringResource(R.string.dash_engine_on_missing, native.message)
     }
     GroupHeader(stringResource(R.string.dash_group_engine))

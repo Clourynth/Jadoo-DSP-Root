@@ -3110,21 +3110,21 @@ class JadooDspService : Service() {
     }
 
     /**
-     * What DspEngine.attach / updateHeadroom would pick for the ported features:
-     * the automatic input trim (precise gain staging, "keep full loudness",
-     * volume headroom) and the limiter threshold (-0.3 dBFS plus the headroom
-     * offset, which carries the whole budget when precise staging is off).
-     * Inputs are the ported ones only: the PreEQ curve, Surround and Mobile Bass.
+     * What DspEngine.attach / updateHeadroom pick, from the same inputs: the
+     * automatic input trim (precise gain staging, "keep full loudness", volume
+     * headroom) and the limiter threshold offset (the whole budget when
+     * precise staging is off). Every feature now counts, MBC-based ones too.
      */
     private fun libraryStaging(eq: FloatArray): Pair<Float, Float> {
         val left = eq.copyOfRange(0, EqBands.count)
         val right = eq.copyOfRange(EqBands.count, EqBands.count * 2)
         val precise = _preciseGainStaging.value
-        val bluetoothPlan = currentOutputDeviceApiType in BLUETOOTH_OUTPUT_TYPES && precise
+        val bluetoothPlan = onBluetoothPlan()
         val budget = dspEngine.calculateGainBudget(
-            false, DbfbMode.Off, false, false, 0f,
+            _hiResUpscalerEnabled.value, _dbfbMode.value, _analogBassEnabled.value,
+            _tubeWarmthEnabled.value, _tubeWarmthIntensity.value,
             _mobileBassEnabled.value, _mobileBassIntensity.value,
-            _surroundMode.value, false, 0f,
+            _surroundMode.value, _harmonicExciterEnabled.value, _harmonicExciterIntensity.value,
             featureBassExtension(), featureTrebleExtension(), mobileBassExtension(),
             preEqBassPeakDb(), preEqTreblePeakDb()
         )
@@ -3137,9 +3137,11 @@ class JadooDspService : Service() {
             else -> dspEngine.levelMatchTrimDb(
                 left, right,
                 dspEngine.stageBoostDb(
-                    false, DbfbMode.Off, false, false, 0f,
+                    _hiResUpscalerEnabled.value, _dbfbMode.value, _analogBassEnabled.value,
+                    _tubeWarmthEnabled.value, _tubeWarmthIntensity.value,
                     _mobileBassEnabled.value, _mobileBassIntensity.value,
-                    false, 0f, featureBassExtension(), featureTrebleExtension()
+                    _harmonicExciterEnabled.value, _harmonicExciterIntensity.value,
+                    featureBassExtension(), featureTrebleExtension()
                 ),
                 volumeHeadroom
             )
@@ -3194,14 +3196,55 @@ class JadooDspService : Service() {
         }
     }
 
+    private var libMbcSent: List<MbcBandSpec> = emptyList()
+    private var libPostSent: FloatArray? = null
+    private var libPostSentValid = false
+
+    private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =
+        a.cutoffFrequency == b.cutoffFrequency && a.attackTime == b.attackTime &&
+            a.releaseTime == b.releaseTime && a.ratio == b.ratio && a.threshold == b.threshold &&
+            a.kneeWidth == b.kneeWidth && a.noiseGateThreshold == b.noiseGateThreshold &&
+            a.expanderRatio == b.expanderRatio && a.preGain == b.preGain && a.postGain == b.postGain
+
+    /** Sends the MBC plan and PostEQ, only the bands that changed. */
+    private fun sendLibraryPlan(plan: List<MbcBandSpec>, postEq: FloatArray?) {
+        val sent = libMbcSent
+        plan.forEachIndexed { i, spec ->
+            if (i >= sent.size || !sameSpec(spec, sent[i])) NativeEngine.setMbcBand(i, spec)
+        }
+        if (plan.size != sent.size) NativeEngine.setMbcCount(plan.size)
+        libMbcSent = plan
+        if (!libPostSentValid || !(postEq?.contentEquals(libPostSent) ?: (libPostSent == null))) {
+            NativeEngine.setPostEq(postEq)
+            libPostSent = postEq?.copyOf()
+            libPostSentValid = true
+        }
+    }
+
+    private fun libraryOff() {
+        NativeEngine.stop()
+        dspEngine.applyLibraryTube(false, 0f)
+        dspEngine.libraryState = null
+        _dspBypassed.value = true
+        scheduleResponseRefresh()
+    }
+
     private fun applyLibrary() {
         if (!_masterEnabled.value || hearPrintTestActive) {
-            NativeEngine.stop()
-            _dspBypassed.value = true
+            libraryOff()
             return
+        }
+        // Tube Warmth's LoudnessEnhancer goes in BEFORE the native effect so it
+        // sits ahead of the limiter, as it does ahead of the DP in attach().
+        val tubeOn = _tubeWarmthEnabled.value
+        if (dspEngine.applyLibraryTube(tubeOn, _tubeWarmthIntensity.value) && NativeEngine.state.value.created) {
+            NativeEngine.stop()
+            libraryRetryAtMs = 0L
         }
         if (!NativeEngine.state.value.created) {
             libEqSent = null // a fresh engine is seeded with the EQ, not glided to it
+            libMbcSent = emptyList()
+            libPostSentValid = false
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < libraryRetryAtMs) {
                 _dspBypassed.value = true
@@ -3217,17 +3260,51 @@ class JadooDspService : Service() {
         }
         val eq = libraryEqCurve()
         val (trimDb, limiterHeadroomDb) = libraryStaging(eq)
+        val bluetoothPlan = onBluetoothPlan()
+        val sbc = sbcDynamicsActive()
+        val tubeMakeup = if (bluetoothPlan && tubeOn && !dspEngine.tubeEnhancerFailed) DspEngine.BT_TUBE_MAKEUP_DB else 0f
+        val sbcTrim = if (sbc) SbcEngine.HEADROOM_TRIM_DB else 0f
         // Same input stage as DspEngine.applyInputGain: pre gain plus the
-        // automatic gain-staging trim, limited to the same +-12 dB.
-        NativeEngine.setPreGainDb((_preGainDb.value + trimDb).coerceIn(-12f, 12f))
-        NativeEngine.setPostGainDb(_postGainDb.value)
+        // automatic trim (plus Bluetooth Tube makeup), limited to +-12 dB; post
+        // gain carries the SBC overshoot trim like effectivePostGainDb.
+        val inputDb = (_preGainDb.value + trimDb + tubeMakeup).coerceIn(-12f, 12f)
+        val postDb = (_postGainDb.value + sbcTrim).coerceIn(-12f, 12f)
+        NativeEngine.setPreGainDb(inputDb)
+        NativeEngine.setPostGainDb(postDb)
         applyLibraryLimiter(limiterHeadroomDb)
         sendLibraryEq(eq)
-        NativeEngine.setMobileBass(_mobileBassEnabled.value, _mobileBassIntensity.value)
+
+        val left = eq.copyOfRange(0, EqBands.count)
+        val right = eq.copyOfRange(EqBands.count, EqBands.count * 2)
+        val voicing = analogBassVoicing()
+        val plan = dspEngine.libraryMbcPlan(
+            bluetoothPlan,
+            _hiResUpscalerEnabled.value, _dbfbMode.value,
+            _hdrDynamicsEnabled.value, _hdrMode.value,
+            _analogBassEnabled.value, voicing,
+            _mobileBassEnabled.value, _mobileBassIntensity.value,
+            _harmonicExciterEnabled.value, _harmonicExciterIntensity.value,
+            featureBassExtension(), featureTrebleExtension(), mobileBassExtension(),
+            remoteTuning.hdrRestorationThreshold, remoteTuning.hdrRestorationKnee,
+            remoteTuning.hdrRestorationExpanderRatio,
+            sbc, SbcEngine.crestBandCutoffHz(digitalFilterEngine.sampleRateHz),
+            left, right
+        )
+        val postEq = dspEngine.libraryPostEq(
+            _analogBassEnabled.value, _mobileBassEnabled.value, _mobileBassIntensity.value,
+            voicing, featureBassExtension()
+        )
+        sendLibraryPlan(plan, postEq)
+
         // Nothing configured: true bypass, like DspEngine releasing the effect.
         val active = hasActiveDspFeatures()
         NativeEngine.setBypass(!active)
         _dspBypassed.value = !active
+        dspEngine.libraryState = if (active) DspEngine.LibraryState(
+            left, right, plan, postEq,
+            inputDb + postDb + dspEngine.libraryTubeGainDb()
+        ) else null
+        scheduleResponseRefresh()
     }
 
     private fun onProcessingModeChanged(mode: ProcessingMode) {
@@ -3244,6 +3321,7 @@ class JadooDspService : Service() {
             scheduleResponseRefresh()
         } else {
             NativeEngine.stop()
+            dspEngine.libraryState = null
             if (_masterEnabled.value) resolveAndAttachSession()
         }
         updateNotification()
@@ -3255,7 +3333,8 @@ class JadooDspService : Service() {
             delay(150)
             val rate = digitalFilterEngine.sampleRateHz.toInt().takeIf { it > 0 } ?: 48_000
             val curve = withContext(Dispatchers.Default) {
-                dspEngine.staticResponseDb(DpResponse.DISPLAY_FREQUENCIES_HZ, rate)
+                if (libraryMode) dspEngine.libraryResponseDb(DpResponse.DISPLAY_FREQUENCIES_HZ, rate)
+                else dspEngine.staticResponseDb(DpResponse.DISPLAY_FREQUENCIES_HZ, rate)
             }
             _responseCurveDb.value = curve ?: FloatArray(DpResponse.DISPLAY_FREQUENCIES_HZ.size)
         }

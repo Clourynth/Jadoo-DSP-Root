@@ -20,8 +20,7 @@ import java.util.UUID
  * not exist and [start] reports that instead of failing silently.
  *
  * Wire format (see native/src/jadoo_fx.c): parameter = int32 LE id, value = 4
- * bytes LE. Only the features ported to the library are here: pre gain, post
- * gain and Mobile Bass.
+ * bytes LE, or a fixed-size table (EQ gains, MBC band, PostEQ).
  */
 object NativeEngine {
     private const val TAG = "NativeEngine"
@@ -38,8 +37,10 @@ object NativeEngine {
     const val PARAM_LIMITER_SHAPE = 0x0013
     const val PARAM_EQ_GAINS = 0x0030
     const val EQ_BANDS = 15
-    const val PARAM_MOBILE_BASS_ENABLE = 0x0020
-    const val PARAM_MOBILE_BASS_AMOUNT = 0x0021
+    const val PARAM_MBC_COUNT = 0x0040
+    const val PARAM_MBC_BAND = 0x0041
+    const val PARAM_POST_EQ = 0x0042
+    const val MBC_MAX_BANDS = 32
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
     const val PARAM_CHANNELS = 0x0102
@@ -48,7 +49,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 5
+    const val EXPECTED_VERSION = 6
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -58,6 +59,8 @@ object NativeEngine {
         val enabled: Boolean = false,
         val hasControl: Boolean = false,
         val outdatedModule: Boolean = false,
+        /** The module's effect is registered with the audio server (found without power on). */
+        val available: Boolean = false,
         val message: String = "Not started",
     )
 
@@ -67,6 +70,51 @@ object NativeEngine {
     private var effect: AudioEffect? = null
     private var setParamMethod: Method? = null
     private var getParamMethod: Method? = null
+
+    /**
+     * Looks for the module without the app's power switch: asks the audio server
+     * for its registered effects, and if ours is there briefly creates it to read
+     * the library version (never enabled, released at once). Does nothing while
+     * the effect is running.
+     */
+    @Synchronized
+    fun probe(): State {
+        if (effect != null) return _state.value
+        return try {
+            exemptHiddenApi()
+            val found = AudioEffect.queryEffects()?.any { it.uuid == EFFECT_UUID } == true
+            if (!found) return publish(State(message = "The jadoodsp_fx effect is not registered (module missing or phone not rebooted)"))
+            var ver = Int.MIN_VALUE
+            try {
+                val ctor = AudioEffect::class.java.getDeclaredConstructor(
+                    UUID::class.java, UUID::class.java,
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                ).apply { isAccessible = true }
+                val fx = ctor.newInstance(EFFECT_TYPE_NULL, EFFECT_UUID, 0, SESSION_GLOBAL) as AudioEffect
+                try {
+                    val get = AudioEffect::class.java
+                        .getDeclaredMethod("getParameter", ByteArray::class.java, ByteArray::class.java)
+                        .apply { isAccessible = true }
+                    val out = ByteArray(4)
+                    val r = get.invoke(fx, intBytes(PARAM_VERSION), out) as Int
+                    if (r >= 0) ver = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).int
+                } finally {
+                    fx.release()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "probe: version read failed", t)
+            }
+            val stale = ver != Int.MIN_VALUE && ver != EXPECTED_VERSION
+            publish(State(
+                available = true, outdatedModule = stale,
+                message = if (stale) "Module found, library version $ver (need $EXPECTED_VERSION)"
+                else "Module found, ready"
+            ))
+        } catch (t: Throwable) {
+            Log.w(TAG, "probe failed", t)
+            publish(State(message = "Probe failed: ${t.javaClass.simpleName}: ${t.message}"))
+        }
+    }
 
     @Synchronized
     fun start(): State {
@@ -91,6 +139,7 @@ object NativeEngine {
             publish(
                 State(
                     created = true,
+                    available = true,
                     enabled = en == AudioEffect.SUCCESS,
                     hasControl = fx.hasControl(),
                     outdatedModule = stale,
@@ -119,7 +168,8 @@ object NativeEngine {
             Log.w(TAG, "release failed", t)
         }
         effect = null
-        return publish(State(message = "Released"))
+        val prev = _state.value
+        return publish(State(available = prev.available, outdatedModule = prev.outdatedModule, message = "Released"))
     }
 
     @Synchronized
@@ -159,11 +209,30 @@ object NativeEngine {
         return writeParam(PARAM_EQ_GAINS, buf.array())
     }
 
+    /** Number of MBC bands in use (0 = MBC off). The bands themselves go in through [setMbcBand]. */
     @Synchronized
-    fun setMobileBass(enabled: Boolean, amount: Float): Int {
-        val a = writeParam(PARAM_MOBILE_BASS_AMOUNT, floatBytes(amount.coerceIn(0f, 1f)))
-        val b = writeParam(PARAM_MOBILE_BASS_ENABLE, intBytes(if (enabled) 1 else 0))
-        return if (a != AudioEffect.SUCCESS) a else b
+    fun setMbcCount(count: Int): Int =
+        writeParam(PARAM_MBC_COUNT, intBytes(count.coerceIn(0, MBC_MAX_BANDS)))
+
+    /** One MBC band: index, then the ten MbcBand fields in DynamicsProcessing order. */
+    @Synchronized
+    fun setMbcBand(index: Int, b: MbcBandSpec): Int {
+        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(index.toFloat())
+        buf.putFloat(b.cutoffFrequency).putFloat(b.attackTime).putFloat(b.releaseTime)
+        buf.putFloat(b.ratio).putFloat(b.threshold).putFloat(b.kneeWidth)
+        buf.putFloat(b.noiseGateThreshold).putFloat(b.expanderRatio)
+        buf.putFloat(b.preGain).putFloat(b.postGain)
+        return writeParam(PARAM_MBC_BAND, buf.array())
+    }
+
+    /** PostEQ: [bands] is 4 x (cutoff Hz, gain dB), or null to switch it off. */
+    @Synchronized
+    fun setPostEq(bands: FloatArray?): Int {
+        val buf = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(if (bands != null) 1f else 0f)
+        for (i in 0 until 8) buf.putFloat(bands?.getOrNull(i) ?: 0f)
+        return writeParam(PARAM_POST_EQ, buf.array())
     }
 
     @Synchronized
