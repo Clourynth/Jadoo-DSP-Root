@@ -59,7 +59,7 @@ static int32_t configure(effect_handle_t h, uint32_t rate, uint32_t chmask, uint
 /* effect_param_t with an int32 id and a 4 byte value */
 static int32_t set_param(effect_handle_t h, int32_t id, const void *val, uint32_t vsize)
 {
-    uint8_t buf[128];
+    uint8_t buf[256];
     effect_param_t *p = (effect_param_t *)buf;
     memset(buf, 0, sizeof buf);
     p->psize = 4;
@@ -77,7 +77,8 @@ static int32_t set_f(effect_handle_t h, int32_t id, float v) { return set_param(
 static int32_t set_i(effect_handle_t h, int32_t id, int32_t v) { return set_param(h, id, &v, 4); }
 static int32_t set_pre(effect_handle_t h, float db) { return set_f(h, 0x10, db); }
 static int32_t set_post(effect_handle_t h, float db) { return set_f(h, 0x11, db); }
-static int32_t set_eq(effect_handle_t h, const float *g) { return set_param(h, 0x30, g, 60); }
+static int32_t set_eq(effect_handle_t h, const float *g) { float both[30]; memcpy(both, g, 60); memcpy(both + 15, g, 60); return set_param(h, 0x30, both, 120); }
+static int32_t set_eq2(effect_handle_t h, const float *l, const float *r) { float both[30]; memcpy(both, l, 60); memcpy(both + 15, r, 60); return set_param(h, 0x30, both, 120); }
 
 static int32_t get_param(effect_handle_t h, int32_t id, void *val4)
 {
@@ -376,10 +377,41 @@ static void test_eq(void)
     CHECK(r > 5.0 && r < 15.5, "band 0 (bins 0-1, clamped to +15 dB) boosts 40 Hz without exceeding the clamp: %+.3f", r);
     r = sine_gain_db(h, 3500.0, 0.01, 2.0, 48000); /* 3162..5020 Hz, band 11 -> -4 dB */
     CHECK(fabs(r + 4.0) < 0.2, "band 11 -4 dB: %+.3f", r);
+    /* per channel: left +6 dB, right -6 dB in band 8 (Surround style) */
+    {
+        float l[15] = { 0 }, r2[15] = { 0 };
+        l[8] = 6.0f; r2[8] = -6.0f;
+        set_eq2(h, l, r2);
+        float in[960], out[960];
+        double ph = 0, el = 0, er = 0, il = 0;
+        for (int blk = 0; blk < 300; blk++)
+        {
+            for (int i = 0; i < 480; i++) { in[i * 2] = in[i * 2 + 1] = (float)(0.01 * sin(ph)); ph += 2 * PI * 1000.0 / 48000.0; }
+            run(h, in, out, 480);
+            if (blk > 200) for (int i = 0; i < 480; i++) { el += (double)out[i * 2] * out[i * 2]; er += (double)out[i * 2 + 1] * out[i * 2 + 1]; il += (double)in[i * 2] * in[i * 2]; }
+        }
+        CHECK(fabs(10 * log10(el / il) - 6.0) < 0.2, "left channel +6 dB: %+.2f", 10 * log10(el / il));
+        CHECK(fabs(10 * log10(er / il) + 6.0) < 0.2, "right channel -6 dB: %+.2f", 10 * log10(er / il));
+        set_eq(h, g);
+    }
+    /* limiter shape */
+    {
+        float shape[3] = { 5.0f, 100.0f, 5.0f };
+        CHECK(set_param(h, 0x13, shape, 12) == 0, "limiter shape set");
+        set_pre(h, 12.0f); set_eq(h, (float[15]){ 0 });
+        set_f(h, 0x12, -4.0f);
+        double gl = sine_gain_db(h, 1000.0, 0.5, 4.0, 48000);
+        /* env 4.22 dB over -4.0 = 8.22; ratio 5 -> (1/5 - 1) * 8.22 = -6.58 */
+        CHECK(fabs(gl - (12.0 - 6.58)) < 0.4, "tube-style limiter: %+.2f dB, formula %+.2f", gl, 12.0 - 6.58);
+        float bad[3] = { 5.0f, NAN, 5.0f };
+        CHECK(set_param(h, 0x13, bad, 12) == -EINVAL, "NaN shape refused");
+        float def[3] = { 12.0f, 90.0f, 10.0f };
+        set_param(h, 0x13, def, 12); set_f(h, 0x12, -0.3f); set_pre(h, 0.0f);
+    }
     /* wrong size / NaN refused */
     float bad[15]; memcpy(bad, g, sizeof g); bad[3] = NAN;
     CHECK(set_eq(h, bad) == -EINVAL, "NaN EQ refused");
-    CHECK(set_param(h, 0x30, g, 56) == -EINVAL, "short EQ array refused");
+    { float big[40] = {0}; CHECK(set_param(h, 0x30, big, 116) == -EINVAL, "short EQ array refused"); }
     AELI.release_effect(h);
 }
 
@@ -553,7 +585,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 4, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 5, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");

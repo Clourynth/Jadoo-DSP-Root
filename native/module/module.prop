@@ -1,6 +1,6 @@
 id=jadoodsp_fx
 name=JadOO DSP Native Engine
-version=v0.4.0-eq-limiter
-versionCode=4
+version=v0.5.0-peq-limiter-variants
+versionCode=5
 author=JadOO
 description=Native audio effect library for JadOO DSP (global session 0): 15-band + parametric EQ, pre gain, post gain, Mobile Bass, limiter. Used only when the app is set to Library mode.

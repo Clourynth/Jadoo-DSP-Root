@@ -35,6 +35,7 @@ object NativeEngine {
     const val PARAM_PRE_GAIN_DB = 0x0010
     const val PARAM_POST_GAIN_DB = 0x0011
     const val PARAM_LIMITER_THRESHOLD_DB = 0x0012
+    const val PARAM_LIMITER_SHAPE = 0x0013
     const val PARAM_EQ_GAINS = 0x0030
     const val EQ_BANDS = 15
     const val PARAM_MOBILE_BASS_ENABLE = 0x0020
@@ -47,7 +48,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 4
+    const val EXPECTED_VERSION = 5
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -142,11 +143,19 @@ object NativeEngine {
     fun setLimiterThresholdDb(db: Float): Int =
         writeParam(PARAM_LIMITER_THRESHOLD_DB, floatBytes(db.coerceIn(-60f, 12f)))
 
-    /** The 15 PreEQ band gains in dB (graphic EQ + parametric EQ), both channels alike. */
+    /** Limiter shape: attack ms, release ms, ratio (the variant DspEngine picks). */
+    @Synchronized
+    fun setLimiterShape(attackMs: Float, releaseMs: Float, ratio: Float): Int {
+        val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(attackMs).putFloat(releaseMs).putFloat(ratio)
+        return writeParam(PARAM_LIMITER_SHAPE, buf.array())
+    }
+
+    /** PreEQ band gains in dB: 15 left then 15 right (Surround splits them). */
     @Synchronized
     fun setEqGains(gains: FloatArray): Int {
-        val buf = ByteBuffer.allocate(EQ_BANDS * 4).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until EQ_BANDS) buf.putFloat(gains.getOrElse(i) { 0f }.coerceIn(-15f, 15f))
+        val buf = ByteBuffer.allocate(EQ_BANDS * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until EQ_BANDS * 2) buf.putFloat(gains.getOrElse(i) { 0f }.coerceIn(-15f, 15f))
         return writeParam(PARAM_EQ_GAINS, buf.array())
     }
 

@@ -998,7 +998,7 @@ class JadooDspService : Service() {
      */
     private fun onVolumeMaybeChanged() {
         if (_loudnessEnabled.value) applyLoudnessNow()
-        if (!_masterEnabled.value || dspEngine.dynamicsProcessing == null) return
+        if (!_masterEnabled.value || (!libraryMode && dspEngine.dynamicsProcessing == null)) return
         val before = lastVolumeHeadroomDb
         if (kotlin.math.abs(measureVolumeHeadroom() - before) >= 0.5f) refreshHeadroom()
     }
@@ -1076,6 +1076,10 @@ class JadooDspService : Service() {
         loudnessCompensation = next
 
         if (!_masterEnabled.value) return
+        if (libraryMode) {
+            applyLibrary()
+            return
+        }
         if (dspEngine.dynamicsProcessing == null) {
             // Feature was just switched on while the engine was fully bypassed
             // (nothing else active) — attachSession now sees it as an active
@@ -3091,12 +3095,18 @@ class JadooDspService : Service() {
 
     /**
      * Pushes the ported features to the native effect, creating it on the
-     * global mix first if needed. Only pre gain, post gain and Mobile Bass are
-     * ported; every other feature does nothing in this mode.
+     * global mix first if needed. Ported: the PreEQ curve (all tonal contributors,
+     * Surround split), pre/post gain, Mobile Bass and the limiter variants. The
+     * MBC-based features (HDR, Analog Bass, DBFB, Exciter, HiRes) are not.
      */
-    /** The EQ the library gets: graphic EQ plus the parametric EQ's response on the 15 bands. */
-    private fun libraryEqCurve(): FloatArray = FloatArray(EqBands.count) { i ->
-        (manualBandGains.getOrElse(i) { 0f } + parametricEqShape(i)).coerceIn(-15f, 15f)
+    /**
+     * The PreEQ the library gets: DspEngine's own per-channel curve (graphic EQ,
+     * parametric EQ, Loudness, device tuning, HearPrint/Taste, SBC pre-emphasis,
+     * HDR air shelf, Tube Warmth tone, Surround split), 15 left then 15 right.
+     */
+    private fun libraryEqCurve(): FloatArray {
+        recomputeHearPrint()
+        return preEqCurve(0) + preEqCurve(1)
     }
 
     /**
@@ -3104,28 +3114,28 @@ class JadooDspService : Service() {
      * the automatic input trim (precise gain staging, "keep full loudness",
      * volume headroom) and the limiter threshold (-0.3 dBFS plus the headroom
      * offset, which carries the whole budget when precise staging is off).
-     * Inputs are the ported ones only: the EQ curve and Mobile Bass.
+     * Inputs are the ported ones only: the PreEQ curve, Surround and Mobile Bass.
      */
     private fun libraryStaging(eq: FloatArray): Pair<Float, Float> {
+        val left = eq.copyOfRange(0, EqBands.count)
+        val right = eq.copyOfRange(EqBands.count, EqBands.count * 2)
         val precise = _preciseGainStaging.value
         val bluetoothPlan = currentOutputDeviceApiType in BLUETOOTH_OUTPUT_TYPES && precise
-        val bassPeak = LoudnessContour.BASS_BANDS.maxOf { eq[it] }.coerceAtLeast(0f)
-        val treblePeak = LoudnessContour.TREBLE_BANDS.maxOf { eq[it] }.coerceAtLeast(0f)
         val budget = dspEngine.calculateGainBudget(
             false, DbfbMode.Off, false, false, 0f,
             _mobileBassEnabled.value, _mobileBassIntensity.value,
-            SurroundMode.Off, false, 0f,
+            _surroundMode.value, false, 0f,
             featureBassExtension(), featureTrebleExtension(), mobileBassExtension(),
-            bassPeak, treblePeak
+            preEqBassPeakDb(), preEqTreblePeakDb()
         )
         val headroom = if (bluetoothPlan) 0f else dspEngine.limiterOffsetDb(budget, precise)
         val volumeHeadroom = measureVolumeHeadroom()
         val trim = when {
             !precise -> 0f
-            bluetoothPlan -> dspEngine.bluetoothTrimDb(eq, eq, volumeHeadroom)
+            bluetoothPlan -> dspEngine.bluetoothTrimDb(left, right, volumeHeadroom)
             _keepFullLoudness.value -> 0f
             else -> dspEngine.levelMatchTrimDb(
-                eq, eq,
+                left, right,
                 dspEngine.stageBoostDb(
                     false, DbfbMode.Off, false, false, 0f,
                     _mobileBassEnabled.value, _mobileBassIntensity.value,
@@ -3136,7 +3146,22 @@ class JadooDspService : Service() {
         }
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
-        return trim to (-0.3f + headroom)
+        return trim to headroom
+    }
+
+    /**
+     * The limiter variant DspEngine.attach builds: Pure HDR (20 ms / 40 ms, 2:1,
+     * -0.1 dBFS) wins over Tube Warmth (5 ms / 100 ms, 5:1, -4.0 dBFS), else
+     * the standard 12 ms / 90 ms, 10:1, -0.3 dBFS safety limiter.
+     */
+    private fun applyLibraryLimiter(headroomDb: Float) {
+        val (attack, release, ratio, threshold) = when {
+            _hdrDynamicsEnabled.value && _hdrMode.value == HdrMode.Pure -> arrayOf(20f, 40f, 2f, -0.1f)
+            _tubeWarmthEnabled.value -> arrayOf(5f, 100f, 5f, -4.0f)
+            else -> arrayOf(12f, 90f, 10f, -0.3f)
+        }
+        NativeEngine.setLimiterShape(attack, release, ratio)
+        NativeEngine.setLimiterThresholdDb(threshold + headroomDb)
     }
 
     @Volatile private var libEqSent: FloatArray? = null
@@ -3191,15 +3216,18 @@ class JadooDspService : Service() {
             return
         }
         val eq = libraryEqCurve()
-        val (trimDb, limiterThresholdDb) = libraryStaging(eq)
+        val (trimDb, limiterHeadroomDb) = libraryStaging(eq)
         // Same input stage as DspEngine.applyInputGain: pre gain plus the
         // automatic gain-staging trim, limited to the same +-12 dB.
         NativeEngine.setPreGainDb((_preGainDb.value + trimDb).coerceIn(-12f, 12f))
         NativeEngine.setPostGainDb(_postGainDb.value)
-        NativeEngine.setLimiterThresholdDb(limiterThresholdDb)
+        applyLibraryLimiter(limiterHeadroomDb)
         sendLibraryEq(eq)
         NativeEngine.setMobileBass(_mobileBassEnabled.value, _mobileBassIntensity.value)
-        _dspBypassed.value = false
+        // Nothing configured: true bypass, like DspEngine releasing the effect.
+        val active = hasActiveDspFeatures()
+        NativeEngine.setBypass(!active)
+        _dspBypassed.value = !active
     }
 
     private fun onProcessingModeChanged(mode: ProcessingMode) {
