@@ -3094,24 +3094,79 @@ class JadooDspService : Service() {
      * global mix first if needed. Only pre gain, post gain and Mobile Bass are
      * ported; every other feature does nothing in this mode.
      */
+    /** The EQ the library gets: graphic EQ plus the parametric EQ's response on the 15 bands. */
+    private fun libraryEqCurve(): FloatArray = FloatArray(EqBands.count) { i ->
+        (manualBandGains.getOrElse(i) { 0f } + parametricEqShape(i)).coerceIn(-15f, 15f)
+    }
+
     /**
-     * The automatic input trim DspEngine.attach would pick (precise gain
-     * staging, honouring "keep full loudness" and the volume headroom), for the
-     * ported features only: the EQ curves are flat and only Mobile Bass can
-     * add a stage boost, so this is the same levelMatchTrimDb call with those
-     * inputs. Bluetooth routes trim only the vocal bands of the EQ, which is
-     * flat here, so they get no trim.
+     * What DspEngine.attach / updateHeadroom would pick for the ported features:
+     * the automatic input trim (precise gain staging, "keep full loudness",
+     * volume headroom) and the limiter threshold (-0.3 dBFS plus the headroom
+     * offset, which carries the whole budget when precise staging is off).
+     * Inputs are the ported ones only: the EQ curve and Mobile Bass.
      */
-    private fun libraryTrimDb(): Float {
-        if (!_preciseGainStaging.value || _keepFullLoudness.value) return 0f
-        if (currentOutputDeviceApiType in BLUETOOTH_OUTPUT_TYPES) return 0f
-        val flat = FloatArray(EqBands.count)
-        val boost = dspEngine.stageBoostDb(
+    private fun libraryStaging(eq: FloatArray): Pair<Float, Float> {
+        val precise = _preciseGainStaging.value
+        val bluetoothPlan = currentOutputDeviceApiType in BLUETOOTH_OUTPUT_TYPES && precise
+        val bassPeak = LoudnessContour.BASS_BANDS.maxOf { eq[it] }.coerceAtLeast(0f)
+        val treblePeak = LoudnessContour.TREBLE_BANDS.maxOf { eq[it] }.coerceAtLeast(0f)
+        val budget = dspEngine.calculateGainBudget(
             false, DbfbMode.Off, false, false, 0f,
             _mobileBassEnabled.value, _mobileBassIntensity.value,
-            false, 0f, featureBassExtension(), featureTrebleExtension()
+            SurroundMode.Off, false, 0f,
+            featureBassExtension(), featureTrebleExtension(), mobileBassExtension(),
+            bassPeak, treblePeak
         )
-        return dspEngine.levelMatchTrimDb(flat, flat, boost, measureVolumeHeadroom())
+        val headroom = if (bluetoothPlan) 0f else dspEngine.limiterOffsetDb(budget, precise)
+        val volumeHeadroom = measureVolumeHeadroom()
+        val trim = when {
+            !precise -> 0f
+            bluetoothPlan -> dspEngine.bluetoothTrimDb(eq, eq, volumeHeadroom)
+            _keepFullLoudness.value -> 0f
+            else -> dspEngine.levelMatchTrimDb(
+                eq, eq,
+                dspEngine.stageBoostDb(
+                    false, DbfbMode.Off, false, false, 0f,
+                    _mobileBassEnabled.value, _mobileBassIntensity.value,
+                    false, 0f, featureBassExtension(), featureTrebleExtension()
+                ),
+                volumeHeadroom
+            )
+        }
+        _gainBudgetDb.value = budget
+        _autoTrimDb.value = trim
+        return trim to (-0.3f + headroom)
+    }
+
+    @Volatile private var libEqSent: FloatArray? = null
+    private var libEqTarget: FloatArray? = null
+    private var libEqJob: Job? = null
+
+    /** Same 60 ms / 12 ms glide DspEngine uses for PreEQ band writes; a fresh engine is seeded directly. */
+    private fun sendLibraryEq(target: FloatArray) {
+        val sent = libEqSent
+        if (sent == null) {
+            libEqJob?.cancel()
+            NativeEngine.setEqGains(target)
+            libEqSent = target.copyOf()
+            libEqTarget = target.copyOf()
+            return
+        }
+        if (target.contentEquals(libEqTarget)) return
+        libEqTarget = target.copyOf()
+        libEqJob?.cancel()
+        val start = sent.copyOf()
+        libEqJob = serviceScope.launch {
+            val steps = (DspEngine.GLIDE_DURATION_MS / DspEngine.GLIDE_STEP_MS).toInt().coerceAtLeast(1)
+            for (step in 1..steps) {
+                val p = step.toFloat() / steps
+                val frame = FloatArray(start.size) { start[it] + (target[it] - start[it]) * p }
+                NativeEngine.setEqGains(frame)
+                libEqSent = frame
+                if (step < steps) delay(DspEngine.GLIDE_STEP_MS)
+            }
+        }
     }
 
     private fun applyLibrary() {
@@ -3121,6 +3176,7 @@ class JadooDspService : Service() {
             return
         }
         if (!NativeEngine.state.value.created) {
+            libEqSent = null // a fresh engine is seeded with the EQ, not glided to it
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < libraryRetryAtMs) {
                 _dspBypassed.value = true
@@ -3134,13 +3190,14 @@ class JadooDspService : Service() {
             _dspBypassed.value = true
             return
         }
-        val trimDb = libraryTrimDb()
-        _gainBudgetDb.value = 0f
-        _autoTrimDb.value = trimDb
+        val eq = libraryEqCurve()
+        val (trimDb, limiterThresholdDb) = libraryStaging(eq)
         // Same input stage as DspEngine.applyInputGain: pre gain plus the
         // automatic gain-staging trim, limited to the same +-12 dB.
         NativeEngine.setPreGainDb((_preGainDb.value + trimDb).coerceIn(-12f, 12f))
         NativeEngine.setPostGainDb(_postGainDb.value)
+        NativeEngine.setLimiterThresholdDb(limiterThresholdDb)
+        sendLibraryEq(eq)
         NativeEngine.setMobileBass(_mobileBassEnabled.value, _mobileBassIntensity.value)
         _dspBypassed.value = false
     }
@@ -3201,6 +3258,10 @@ class JadooDspService : Service() {
      * every single pixel of movement.
      */
     private fun applySingleBand(index: Int, gainDb: Float) {
+        if (libraryMode) {
+            if (_masterEnabled.value) applyLibrary()
+            return
+        }
         try {
             if (dspEngine.dynamicsProcessing == null) return
             writeCombinedBand(index, gainDb, _surroundMode.value)
@@ -3215,6 +3276,10 @@ class JadooDspService : Service() {
         // transient "effect not initialized" race never crashes a caller
         // (several call sites invoke this directly from UI callbacks without
         // their own try/catch).
+        if (libraryMode) {
+            if (_masterEnabled.value) applyLibrary()
+            return
+        }
         try {
             recomputeHearPrint()
             if (dspEngine.dynamicsProcessing == null) return

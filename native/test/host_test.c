@@ -59,7 +59,7 @@ static int32_t configure(effect_handle_t h, uint32_t rate, uint32_t chmask, uint
 /* effect_param_t with an int32 id and a 4 byte value */
 static int32_t set_param(effect_handle_t h, int32_t id, const void *val, uint32_t vsize)
 {
-    uint8_t buf[64];
+    uint8_t buf[128];
     effect_param_t *p = (effect_param_t *)buf;
     memset(buf, 0, sizeof buf);
     p->psize = 4;
@@ -77,6 +77,7 @@ static int32_t set_f(effect_handle_t h, int32_t id, float v) { return set_param(
 static int32_t set_i(effect_handle_t h, int32_t id, int32_t v) { return set_param(h, id, &v, 4); }
 static int32_t set_pre(effect_handle_t h, float db) { return set_f(h, 0x10, db); }
 static int32_t set_post(effect_handle_t h, float db) { return set_f(h, 0x11, db); }
+static int32_t set_eq(effect_handle_t h, const float *g) { return set_param(h, 0x30, g, 60); }
 
 static int32_t get_param(effect_handle_t h, int32_t id, void *val4)
 {
@@ -299,13 +300,34 @@ static void test_gain(void)
     set_pre(h, 0.0f); set_post(h, 9.5424f);
     e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 3.0, 20000, &lat);
     CHECK(e < 1e-4, "post +9.54 dB is x3: err %g", e);
-    /* no output clipper any more: gain above full scale passes through */
-    set_pre(h, 12.0f); set_post(h, 12.0f);
-    float in[960], out[960];
-    for (int i = 0; i < 960; i++) in[i] = 0.5f;
-    for (int k = 0; k < 20; k++) run(h, in, out, 480);
-    CHECK(out[958] > 7.0f, "no ceiling: +24 dB of 0.5 -> %f", out[958]);
+    /* limiter: A=0.5 at +12 dB -> envelope 0.8165*1.0 -> 4.26 dB, threshold -0.3,
+     * ratio 10: gain reduction (1/10 - 1) * 4.56 = -4.1 dB */
+    set_pre(h, 12.0f); set_post(h, 0.0f);
+    double gl = sine_gain_db(h, 1000.0, 0.5, 4.0, 48000);
+    CHECK(fabs(gl - (12.0 - 4.1)) < 0.35, "limiter engaged: %+.2f dB, formula %+.2f", gl, 12.0 - 4.1);
+    CHECK(set_f(h, 0x12, 6.0f) == 0, "set limiter threshold");
+    gl = sine_gain_db(h, 1000.0, 0.5, 3.0, 48000);
+    CHECK(fabs(gl - 12.0) < 0.1, "threshold above the level: limiter idle %+.3f", gl);
+    float thr = 0;
+    CHECK(get_param(h, 0x12, &thr) == 0 && near(thr, 6.0f, 1e-6f), "threshold readback");
+    set_f(h, 0x12, -0.3f);
     set_pre(h, 0.0f); set_post(h, 0.0f);
+    {
+        /* linked limiter: a loud left channel pulls the quiet right one down too */
+        float lin[960], lout[960];
+        double ph = 0;
+        set_pre(h, 12.0f);
+        double eR = 0, eRin = 0;
+        for (int blk = 0; blk < 400; blk++)
+        {
+            for (int i = 0; i < 480; i++) { lin[i * 2] = (float)(0.5 * sin(ph)); lin[i * 2 + 1] = (float)(0.01 * sin(ph)); ph += 2 * PI * 1000.0 / 48000.0; }
+            run(h, lin, lout, 480);
+            if (blk > 300) for (int i = 0; i < 480; i++) { eR += (double)lout[i * 2 + 1] * lout[i * 2 + 1]; eRin += (double)lin[i * 2 + 1] * lin[i * 2 + 1]; }
+        }
+        double gr = 10.0 * log10(eR / eRin);
+        CHECK(fabs(gr - (12.0 - 4.1)) < 0.4, "limiter linked across channels: right channel %+.2f dB", gr);
+        set_pre(h, 0.0f);
+    }
 
     float g = 0;
     set_pre(h, 99.0f);
@@ -315,6 +337,7 @@ static void test_gain(void)
     CHECK(set_pre(h, NAN) == -EINVAL, "NaN pre rejected");
     set_pre(h, 6.0f);
 
+    float in[960], out[960];
     /* bypass: bit exact and immediate, values kept */
     CHECK(set_i(h, 2, 1) == 0, "bypass on");
     for (int i = 0; i < 960; i++) in[i] = 0.01f * (float)((i * 7) % 13 - 6);
@@ -325,6 +348,38 @@ static void test_gain(void)
     set_pre(h, 0.0f);
     CHECK(simple(h, EFFECT_CMD_DISABLE) == 0, "DISABLE");
     CHECK(run(h, in, out, 480) == -ENODATA, "disabled -> -ENODATA");
+    AELI.release_effect(h);
+}
+
+static void test_eq(void)
+{
+    effect_handle_t h = ready_float(48000);
+    float g[15] = { 0 };
+    g[8] = 6.0f; /* 820 - 1266 Hz band */
+    CHECK(set_eq(h, g) == 0, "set EQ");
+    double r = sine_gain_db(h, 1000.0, 0.01, 3.0, 48000);
+    CHECK(fabs(r - 6.0) < 0.15, "band 8 +6 dB at 1 kHz: %+.3f", r);
+    r = sine_gain_db(h, 100.0, 0.01, 2.0, 48000);
+    CHECK(fabs(r) < 0.1, "100 Hz untouched: %+.3f", r);
+    r = sine_gain_db(h, 4000.0, 0.01, 2.0, 48000);
+    CHECK(fabs(r) < 0.1, "4 kHz untouched: %+.3f", r);
+    set_pre(h, 3.0f);
+    r = sine_gain_db(h, 1000.0, 0.01, 3.0, 48000);
+    CHECK(fabs(r - 9.0) < 0.15, "EQ + input gain add: %+.3f", r);
+    r = sine_gain_db(h, 100.0, 0.01, 2.0, 48000);
+    CHECK(fabs(r - 3.0) < 0.1, "input gain alone elsewhere: %+.3f", r);
+    set_pre(h, 0.0f);
+    for (int i = 0; i < 15; i++) g[i] = i % 2 ? -4.0f : 3.0f;
+    g[0] = 40.0f; /* clamps to +15 */
+    set_eq(h, g);
+    r = sine_gain_db(h, 40.0, 0.002, 2.0, 48000);
+    CHECK(r > 5.0 && r < 15.5, "band 0 (bins 0-1, clamped to +15 dB) boosts 40 Hz without exceeding the clamp: %+.3f", r);
+    r = sine_gain_db(h, 3500.0, 0.01, 2.0, 48000); /* 3162..5020 Hz, band 11 -> -4 dB */
+    CHECK(fabs(r + 4.0) < 0.2, "band 11 -4 dB: %+.3f", r);
+    /* wrong size / NaN refused */
+    float bad[15]; memcpy(bad, g, sizeof g); bad[3] = NAN;
+    CHECK(set_eq(h, bad) == -EINVAL, "NaN EQ refused");
+    CHECK(set_param(h, 0x30, g, 56) == -EINVAL, "short EQ array refused");
     AELI.release_effect(h);
 }
 
@@ -498,7 +553,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 3, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 4, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -562,6 +617,7 @@ int main(void)
     test_descriptor();
     test_engine_basics();
     test_gain();
+    test_eq();
     test_mobile_bass_response();
     test_mobile_bass_behaviour();
     test_formats();

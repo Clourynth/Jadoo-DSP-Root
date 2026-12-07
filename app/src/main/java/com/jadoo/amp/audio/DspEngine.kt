@@ -1750,7 +1750,7 @@ class DspEngine {
      *    of the WHOLE signal post-MBC, so it stacks on top of whichever zone
      *    is worst rather than being zone-limited itself.
      */
-    private fun calculateGainBudget(
+    internal fun calculateGainBudget(
         hiResEnabled: Boolean,
         dbfbMode: DbfbMode,
         analogBassEnabled: Boolean = false,
@@ -1920,7 +1920,7 @@ class DspEngine {
      *
      * Returns the limiter offset (negative dB, added to the base threshold).
      */
-    private fun limiterOffsetDb(budgetDb: Float, preciseGainStaging: Boolean): Float =
+    internal fun limiterOffsetDb(budgetDb: Float, preciseGainStaging: Boolean): Float =
         // Legacy: the entire budget goes to the threshold, uncapped, and the
         // input is never touched. Reproduces the pre-1.2 numbers exactly —
         // including the pathological ones.
