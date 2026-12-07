@@ -441,6 +441,30 @@ static void test_eq(void)
     AELI.release_effect(h);
 }
 
+static void test_frame_ms(void)
+{
+    effect_handle_t h = ready_float(48000);
+    int32_t blk = 0;
+    CHECK(get_param(h, 0x106, &blk) == 0 && blk == 2048, "default block %d", blk);
+    float ms = 10.0f;
+    CHECK(set_param(h, 0x50, &ms, 4) == 0, "set frame ms");
+    float g = 6.0f;
+    CHECK(set_param(h, 0x10, &g, 4) == 0, "pre gain");
+    double d = sine_gain_db(h, 1000.0, 0.05, 2.0, 48000);
+    CHECK(get_param(h, 0x106, &blk) == 0 && blk == 512, "10 ms -> block %d", blk);
+    CHECK(fabs(d - 6.0) < 0.1, "gain after rebuild %+.3f", d);
+    ms = 1000.0f;
+    CHECK(set_param(h, 0x50, &ms, 4) == 0, "ms clamps");
+    ms = NAN;
+    CHECK(set_param(h, 0x50, &ms, 4) != 0, "NaN refused");
+    ms = 42.0f;
+    set_param(h, 0x50, &ms, 4);
+    d = sine_gain_db(h, 1000.0, 0.05, 2.0, 48000);
+    CHECK(get_param(h, 0x106, &blk) == 0 && blk == 2048, "42 ms -> block %d", blk);
+    CHECK(fabs(d - 6.0) < 0.1, "gain after second rebuild %+.3f", d);
+    AELI.release_effect(h);
+}
+
 static void test_generic_tables(void)
 {
     effect_handle_t h = ready_float(48000);
@@ -643,7 +667,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 6, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 7, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -713,6 +737,7 @@ int main(void)
     test_engine_basics();
     test_gain();
     test_eq();
+    test_frame_ms();
     test_generic_tables();
     test_mobile_bass_response();
     test_mobile_bass_behaviour();

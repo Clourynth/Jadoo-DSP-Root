@@ -1,11 +1,11 @@
 # JadOO DSP native engine
 
-Engine v2 (pre gain, post gain, Mobile Bass) of a legacy-API (HIDL effect HAL) audio effect library plus a KernelSU
-module that registers it, for the JadOO DSP app.
+Native Engine for the JadOO DSP app: a legacy-API (HIDL effect HAL) audio effect library plus a systemless
+module that registers it (authors: rudrakshchatterjee3-creator, Clourynth).
 
 | Path | What |
 |---|---|
-| `src/jadoo_fx.c` | the effect library (pre/post gain, Mobile Bass, output safety; all PCM formats) |
+| `src/jadoo_fx.c` | the effect library (STFT pipeline: PreEQ, MBC, PostEQ, limiter, gains; all PCM formats) |
 | `third_party/essential.h` | AOSP effect API definitions (Apache-2.0) from James34602's Tutorials |
 | `test/run_host_test.sh` | 11k-check DSP and protocol test, ASan + UBSan |
 | `test/test_patch_xml.sh` | tests of the audio_effects.xml patcher |

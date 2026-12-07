@@ -39,6 +39,7 @@
  *   0x0041  MBC band          11 floats: index, then cutoff Hz, attack ms, release ms, ratio,
  *                             threshold dB, knee dB, noise gate dB, expander ratio, pre dB, post dB  set
  *   0x0042  PostEQ            9 floats: enabled, then 4 x (cutoff Hz, gain dB)  set
+ *   0x0050  frame duration    float ms (2..100, default 42): block = smallest pow2 >= ms  set/get
  *   0x0100  engine version    int32                 get
  *   0x0101  sample rate       int32                 get
  *   0x0102  channel count     int32                 get
@@ -57,14 +58,16 @@
 
 #include "essential.h"
 
-#define JADOO_ENGINE_VERSION 6
+#define JADOO_ENGINE_VERSION 7
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
 #define JADOO_CHUNK_SAMPLES 2048 /* samples (frames * channels) converted at a time */
 #define JADOO_MAX_CH 32
 
 /* DPFrequency constants */
-#define JADOO_FRAME_MS 42.0f       /* preferred frame duration the app requests */
+#define JADOO_FRAME_MS 42.0f       /* default preferred frame duration (what the app asks of DP) */
+#define JADOO_FRAME_MS_MIN 2.0f
+#define JADOO_FRAME_MS_MAX 100.0f
 #define JADOO_MIN_BLOCK 8
 #define JADOO_MAX_BLOCK 16384
 #define JADOO_MIN_ENVELOPE 1e-6f
@@ -104,6 +107,7 @@ enum
     JADOO_PARAM_MBC_COUNT = 0x0040,
     JADOO_PARAM_MBC_BAND = 0x0041,
     JADOO_PARAM_POST_EQ = 0x0042,
+    JADOO_PARAM_FRAME_MS = 0x0050, /* preferred frame duration, ms (float) */
     JADOO_PARAM_VERSION = 0x0100,
     JADOO_PARAM_SAMPLE_RATE = 0x0101,
     JADOO_PARAM_CHANNELS = 0x0102,
@@ -190,6 +194,8 @@ typedef struct
     atomic_int postOn;                                  /* requested PostEQ enable   */
     atomic_uint postReq[JADOO_POST_EQ_BANDS][2];        /* cutoff, gain float bits   */
     atomic_int bypass;
+    atomic_uint frameMsBits; /* requested frame duration, ms, float bits */
+    uint32_t curBlock;       /* block size currently configured for */
 
     int configured;
     effect_config_t config;
@@ -375,9 +381,9 @@ static int bin_stop(const jadoo_t *e, float fc)
     return b;
 }
 
-static uint32_t dp_block_size(uint32_t fs)
+static uint32_t dp_block_size(uint32_t fs, float frameMs)
 {
-    uint32_t desired = (uint32_t)(JADOO_FRAME_MS * (float)fs / 1000.0f);
+    uint32_t desired = (uint32_t)(frameMs * (float)fs / 1000.0f);
     uint32_t b = JADOO_MIN_BLOCK;
     while (b < desired && b < JADOO_MAX_BLOCK)
         b <<= 1;
@@ -429,7 +435,7 @@ static void init_bands(jadoo_t *e)
 static int stft_configure(jadoo_t *e)
 {
     stft_free(e);
-    e->block = dp_block_size(e->sampleRate);
+    e->block = dp_block_size(e->sampleRate, bits_to_float(atomic_load_explicit(&e->frameMsBits, memory_order_relaxed)));
     e->hop = e->block / 2;
     const uint32_t n = e->block, h = e->hop;
 
@@ -1019,6 +1025,18 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                               : (e->format == AUDIO_FORMAT_PCM_24_BIT_PACKED) ? 3u * e->channelCount
                                                                               : 4u * e->channelCount;
 
+    /* A new frame duration is picked up here, on the audio thread: the block
+     * is rebuilt like DP's configure() does when the preferred duration changes. */
+    {
+        float ms = bits_to_float(atomic_load_explicit(&e->frameMsBits, memory_order_relaxed));
+        if (dp_block_size(e->sampleRate, ms) != e->block)
+        {
+            if (stft_configure(e) != 0)
+                return -ENOMEM;
+            e->pValid = 0;
+        }
+    }
+
     const int byp = atomic_load_explicit(&e->bypass, memory_order_relaxed) != 0;
     if (byp && !e->wasBypass)
         stft_clear(e); /* restart clean when processing resumes */
@@ -1230,6 +1248,18 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         atomic_store_explicit(&e->postOn, v[0] != 0.0f, memory_order_relaxed);
         return 0;
     }
+    case JADOO_PARAM_FRAME_MS:
+    {
+        float ms;
+        if (p->vsize != sizeof ms)
+            return -EINVAL;
+        memcpy(&ms, val, sizeof ms);
+        if (ms != ms)
+            return -EINVAL;
+        ms = clampf(ms, JADOO_FRAME_MS_MIN, JADOO_FRAME_MS_MAX);
+        atomic_store_explicit(&e->frameMsBits, float_to_bits(ms), memory_order_relaxed);
+        return 0;
+    }
     case JADOO_PARAM_BYPASS:
     {
         int32_t b;
@@ -1272,6 +1302,9 @@ static int32_t do_get_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         break;
     case JADOO_PARAM_RESERVED:
         v.i = 0;
+        break;
+    case JADOO_PARAM_FRAME_MS:
+        v.i = (int32_t)atomic_load_explicit(&e->frameMsBits, memory_order_relaxed);
         break;
     case JADOO_PARAM_BLOCK:
         v.i = (int32_t)e->block;
@@ -1428,6 +1461,7 @@ static int32_t lib_create(const effect_uuid_t *uuid, int32_t sessionId, int32_t 
     if (e == NULL)
         return -ENOMEM;
     e->itfe = &jadoo_interface;
+    atomic_store_explicit(&e->frameMsBits, float_to_bits(JADOO_FRAME_MS), memory_order_relaxed);
     reset_params(e);
     *pEffect = (effect_handle_t)e;
     LOGI("create: session %d, io %d", (int)sessionId, (int)ioId);

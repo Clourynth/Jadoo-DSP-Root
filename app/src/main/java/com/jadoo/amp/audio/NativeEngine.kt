@@ -40,6 +40,7 @@ object NativeEngine {
     const val PARAM_MBC_COUNT = 0x0040
     const val PARAM_MBC_BAND = 0x0041
     const val PARAM_POST_EQ = 0x0042
+    const val PARAM_FRAME_MS = 0x0050
     const val MBC_MAX_BANDS = 32
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
@@ -49,7 +50,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 6
+    const val EXPECTED_VERSION = 7
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -208,6 +209,10 @@ object NativeEngine {
         for (i in 0 until EQ_BANDS * 2) buf.putFloat(gains.getOrElse(i) { 0f }.coerceIn(-15f, 15f))
         return writeParam(PARAM_EQ_GAINS, buf.array())
     }
+
+    /** Preferred frame duration in ms (DP's own knob): the block is the next power of two of it. */
+    @Synchronized
+    fun setFrameMs(ms: Float): Int = writeParam(PARAM_FRAME_MS, floatBytes(ms.coerceIn(2f, 100f)))
 
     /** Number of MBC bands in use (0 = MBC off). The bands themselves go in through [setMbcBand]. */
     @Synchronized

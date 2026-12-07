@@ -689,6 +689,9 @@ class JadooDspService : Service() {
         appliedMode = EngineMode.mode.value
         dspEngine.libraryBlocked = libraryMode
         serviceScope.launch { EngineMode.mode.collect { onProcessingModeChanged(it) } }
+        serviceScope.launch {
+            EngineMode.frameMs.collect { if (libraryMode && _masterEnabled.value) applyLibrary() }
+        }
 
         startForegroundService()
         registerMediaSessionListener()
@@ -3199,6 +3202,7 @@ class JadooDspService : Service() {
     private var libMbcSent: List<MbcBandSpec> = emptyList()
     private var libPostSent: FloatArray? = null
     private var libPostSentValid = false
+    private var libFrameSent: Float? = null
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =
         a.cutoffFrequency == b.cutoffFrequency && a.attackTime == b.attackTime &&
@@ -3245,6 +3249,7 @@ class JadooDspService : Service() {
             libEqSent = null // a fresh engine is seeded with the EQ, not glided to it
             libMbcSent = emptyList()
             libPostSentValid = false
+            libFrameSent = null
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < libraryRetryAtMs) {
                 _dspBypassed.value = true
@@ -3257,6 +3262,11 @@ class JadooDspService : Service() {
         if (!st.created || st.outdatedModule) {
             _dspBypassed.value = true
             return
+        }
+        val frameMs = EngineMode.frameMs.value
+        if (libFrameSent != frameMs) {
+            NativeEngine.setFrameMs(frameMs)
+            libFrameSent = frameMs
         }
         val eq = libraryEqCurve()
         val (trimDb, limiterHeadroomDb) = libraryStaging(eq)

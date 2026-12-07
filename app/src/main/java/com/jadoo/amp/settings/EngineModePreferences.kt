@@ -2,6 +2,7 @@ package com.jadoo.amp.settings
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
@@ -16,11 +17,10 @@ private val Context.engineDataStore by preferencesDataStore(name = "engine_mode"
 /**
  * Which engine produces the sound.
  *
- * [Dynamics]: Android's DynamicsProcessing, every JadOO feature (the default).
- * [Library]: the JadOO native effect library loaded by the audio HAL through
- * the KernelSU module. Only features that have been ported to the library do
- * anything in this mode; the rest are silent. DynamicsProcessing is never
- * created while this mode is on.
+ * [Dynamics]: the Android Engine, Android's DynamicsProcessing (the default).
+ * [Library]: the Native Engine, the jadoodsp effect library loaded by the audio
+ * HAL through the systemless module. DynamicsProcessing is never created while
+ * this mode is on.
  */
 enum class ProcessingMode { Dynamics, Library }
 
@@ -31,21 +31,37 @@ object EngineMode {
     private val _mode = MutableStateFlow(ProcessingMode.Dynamics)
     val mode: StateFlow<ProcessingMode> = _mode.asStateFlow()
 
+    private val FRAME_KEY = floatPreferencesKey("native_frame_ms")
+
+    /** Frame duration the Native Engine asks for, ms. 42 is what DynamicsProcessing gets. */
+    const val DEFAULT_FRAME_MS = 42f
+    private val _frameMs = MutableStateFlow(DEFAULT_FRAME_MS)
+    val frameMs: StateFlow<Float> = _frameMs.asStateFlow()
+
     @Volatile private var loaded = false
 
     /** Reads the stored choice once; later calls are no-ops. */
     suspend fun load(context: Context) {
         if (loaded) return
-        val stored = try {
-            context.applicationContext.engineDataStore.data.first()[KEY]
+        val prefs = try {
+            context.applicationContext.engineDataStore.data.first()
         } catch (_: Exception) {
             null
         }
+        val stored = prefs?.get(KEY)
         if (loaded) return // a set() raced ahead of the read: it wins
+        _frameMs.value = prefs?.get(FRAME_KEY)?.coerceIn(2f, 100f) ?: DEFAULT_FRAME_MS
         _mode.value = stored
             ?.let { name -> ProcessingMode.entries.firstOrNull { it.name == name } }
             ?: ProcessingMode.Dynamics
         loaded = true
+    }
+
+    fun setFrameMs(context: Context, ms: Float, scope: CoroutineScope) {
+        loaded = true
+        _frameMs.value = ms
+        val app = context.applicationContext
+        scope.launch { app.engineDataStore.edit { it[FRAME_KEY] = ms } }
     }
 
     fun set(context: Context, mode: ProcessingMode, scope: CoroutineScope) {

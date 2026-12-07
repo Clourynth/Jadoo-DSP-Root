@@ -1,6 +1,6 @@
 id=jadoodsp_fx
 name=JadOO DSP Native Engine
-version=v0.6.0-generic-mbc
-versionCode=6
-author=JadOO
-description=Native audio effect library for JadOO DSP (global session 0): EQ, parametric EQ, gains, multiband compressor tables, PostEQ, limiter. Used only when the app is set to Library mode.
+version=v0.7.0
+versionCode=7
+author=rudrakshchatterjee3-creator, Clourynth
+description=Native Engine for JadOO DSP: audio effects processed by the system audio effect library.
