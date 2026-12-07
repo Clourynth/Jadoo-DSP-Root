@@ -478,7 +478,8 @@ static int stft_configure(jadoo_t *e)
         e->sinT[k] = (float)s;
     }
     /* flat-top Hann with overlap = N / 2 is the periodic Hann window; the
-     * analysis and synthesis window is its square root */
+     * analysis and synthesis window is its square root. windowRms is taken
+     * from that square-rooted window, as DPFrequency::configure does. */
     double sq = 0.0;
     for (uint32_t i = 0; i < n; i++)
     {
@@ -486,7 +487,7 @@ static int stft_configure(jadoo_t *e)
         sincos_full(6.283185307179586476925 * (double)i / (double)n, &s, &c);
         const double w = 0.5 * (1.0 - c);
         e->win[i] = (float)my_sqrt(w);
-        sq += w * w;
+        sq += (double)e->win[i] * (double)e->win[i]; /* DP sums the square of the already square-rooted window */
     }
     double rms = my_sqrt(sq / (double)n);
     e->windowRms = (float)(rms > JADOO_MIN_ENVELOPE ? rms : JADOO_MIN_ENVELOPE);

@@ -327,11 +327,12 @@ static void test_gain(void)
     set_pre(h, 0.0f); set_post(h, 9.5424f);
     e = delay_error(h, AUDIO_FORMAT_PCM_FLOAT, 2, 3.0, 20000, &lat);
     CHECK(e < 1e-4, "post +9.54 dB is x3: err %g", e);
-    /* limiter: A=0.5 at +12 dB -> envelope 0.8165*1.0 -> 4.26 dB, threshold -0.3,
-     * ratio 10: gain reduction (1/10 - 1) * 4.56 = -4.1 dB */
+    /* limiter: A=0.5 at +12 dB -> amplitude 1.99; DP's window RMS is sqrt(0.5), so the
+     * envelope is A / (2 * 0.7071) = 1.407 -> 2.97 dB, threshold -0.3, ratio 10:
+     * gain reduction (1/10 - 1) * 3.27 = -2.94 dB */
     set_pre(h, 12.0f); set_post(h, 0.0f);
     double gl = sine_gain_db(h, 1000.0, 0.5, 4.0, 48000);
-    CHECK(fabs(gl - (12.0 - 4.1)) < 0.35, "limiter engaged: %+.2f dB, formula %+.2f", gl, 12.0 - 4.1);
+    CHECK(fabs(gl - (12.0 - 2.94)) < 0.35, "limiter engaged: %+.2f dB, formula %+.2f", gl, 12.0 - 2.94);
     CHECK(set_f(h, 0x12, 6.0f) == 0, "set limiter threshold");
     gl = sine_gain_db(h, 1000.0, 0.5, 3.0, 48000);
     CHECK(fabs(gl - 12.0) < 0.1, "threshold above the level: limiter idle %+.3f", gl);
@@ -352,7 +353,7 @@ static void test_gain(void)
             if (blk > 300) for (int i = 0; i < 480; i++) { eR += (double)lout[i * 2 + 1] * lout[i * 2 + 1]; eRin += (double)lin[i * 2 + 1] * lin[i * 2 + 1]; }
         }
         double gr = 10.0 * log10(eR / eRin);
-        CHECK(fabs(gr - (12.0 - 4.1)) < 0.4, "limiter linked across channels: right channel %+.2f dB", gr);
+        CHECK(fabs(gr - (12.0 - 2.94)) < 0.4, "limiter linked across channels: right channel %+.2f dB", gr);
         set_pre(h, 0.0f);
     }
 
@@ -427,8 +428,8 @@ static void test_eq(void)
         set_pre(h, 12.0f); set_eq(h, (float[15]){ 0 });
         set_f(h, 0x12, -4.0f);
         double gl = sine_gain_db(h, 1000.0, 0.5, 4.0, 48000);
-        /* env 4.22 dB over -4.0 = 8.22; ratio 5 -> (1/5 - 1) * 8.22 = -6.58 */
-        CHECK(fabs(gl - (12.0 - 6.58)) < 0.4, "tube-style limiter: %+.2f dB, formula %+.2f", gl, 12.0 - 6.58);
+        /* env 2.97 dB over -4.0 = 6.97; ratio 5 -> (1/5 - 1) * 6.97 = -5.58 */
+        CHECK(fabs(gl - (12.0 - 5.58)) < 0.4, "tube-style limiter: %+.2f dB, formula %+.2f", gl, 12.0 - 5.58);
         float bad[3] = { 5.0f, NAN, 5.0f };
         CHECK(set_param(h, 0x13, bad, 12) == -EINVAL, "NaN shape refused");
         float def[3] = { 12.0f, 90.0f, 10.0f };
