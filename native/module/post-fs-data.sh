@@ -24,8 +24,10 @@ if [ "$(getprop ro.audio.ignore_effects)" = "true" ]; then
   resetprop ro.audio.ignore_effects false 2>/dev/null && log "ro.audio.ignore_effects reset to false"
 fi
 
-# The module's system/ tree is mounted by Magisk / KernelSU / Magic Mount after
-# this script. Here only AML-managed audio_effects files get our entries; the
-# bind-mount fallback runs from service.sh if the tree did not take effect.
+# The library comes from the module's system/ tree (mounted by Magisk / KernelSU /
+# Magic Mount after this script). The audio_effects files are patched from the live
+# system file and bind-mounted here, before audioserver starts, so no audio
+# service restart is ever needed. AML-managed files get our entries too.
 patch_aml_files
+mount_xml || log "no audio_effects file was patched"
 log "post-fs-data: done"

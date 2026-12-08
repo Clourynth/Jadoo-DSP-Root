@@ -1,15 +1,14 @@
 # JadOO DSP Native Engine - installer (Magisk / KernelSU / KernelSU Next / Kitsune)
-# Layout and detection follow the JamesDSP module: the library and the patched
-# audio_effects files live in the module's system/ tree (so Magisk, KernelSU
-# and Magic Mount all mount them), AML is honoured, and post-fs-data/service
-# scripts add a bind-mount fallback.
+# Detection and AML handling follow the JamesDSP module. The library lives in the
+# module's system/ tree (Magisk, KernelSU and Magic Mount all mount it); the
+# audio_effects files are patched and bind-mounted early at every boot.
 
 NVBASE=${NVBASE:-/data/adb}
 MODDIR=$MODPATH
 . "$MODPATH/common.sh"
 
 ui_print " "
-ui_print "- JadOO DSP Native Engine v0.8.0"
+ui_print "- JadOO DSP Native Engine v0.8.1"
 ui_print "  Runs the JadOO DSP effect chain (EQ, gains, multiband"
 ui_print "  compressor, post EQ, limiter, bass and exciter) inside its own"
 ui_print "  audio effect library instead of Android DynamicsProcessing."
@@ -71,28 +70,27 @@ echo "$SFX" > "$MODPATH/.sfx"
 rm -rf "$MODPATH/payload"
 
 ui_print " "
-ui_print "- Patching audio_effects files -"
-PARTITIONS="/vendor /odm /system"
+ui_print "- Checking audio_effects files -"
+# The files are patched at every boot from the live system file and bind-mounted
+# early (post-fs-data.sh); nothing is stored in the module for them. Here we only
+# make sure the patch will work. A file that already shows our entry (module
+# updated without reboot) counts as fine.
 NPATCH=0
-for part in $PARTITIONS; do
-  for orig in "$part"/etc/audio_effects*.xml "$part"/etc/audio_effects*.conf; do
-    [ -f "$orig" ] || continue
-    case "$orig" in /system/vendor/*|/system/odm/*) continue;; esac
-    case "$part" in
-      /system) dst="$MODPATH/system$orig";;
-      *) dst="$MODPATH/system$orig";;
-    esac
-    mkdir -p "${dst%/*}"
-    if patch_file "$orig" "$dst" "$SFX"; then
-      ui_print "   patched $orig"
-      NPATCH=$((NPATCH + 1))
-    else
-      rm -f "$dst"
-      ui_print "   skipped $orig"
-    fi
-  done
+CHK="$MODPATH/.check"
+for orig in /odm/etc/audio_effects*.xml /vendor/etc/audio_effects*.xml /odm/etc/audio_effects*.conf /vendor/etc/audio_effects*.conf; do
+  [ -f "$orig" ] || continue
+  if grep -q "$LIB_KEY" "$orig"; then
+    ui_print "   ok (already has the entry) $orig"
+    NPATCH=$((NPATCH + 1))
+  elif patch_file "$orig" "$CHK" "$SFX"; then
+    ui_print "   ok $orig"
+    NPATCH=$((NPATCH + 1))
+  else
+    ui_print "   skipped $orig"
+  fi
+  rm -f "$CHK"
 done
-[ "$NPATCH" -gt 0 ] || abort "! no audio_effects file could be patched"
+[ "$NPATCH" -gt 0 ] || abort "! no audio_effects file can be patched"
 
 # Kitsune Mask keeps extra partitions in a separate root dir
 if [ "$(echo "$MAGISK_VER" | awk -F- '{ print $NF}')" = "kitsune" ]; then
@@ -102,12 +100,9 @@ if [ "$(echo "$MAGISK_VER" | awk -F- '{ print $NF}')" = "kitsune" ]; then
   done
 fi
 
-# Hidden API access, as the JamesDSP module does
-[ "$API" -gt 29 ] && { ui_print "- Enabling hidden api policy"; settings put global hidden_api_policy 1 2>/dev/null; }
-
 rm -f "$MODPATH/.tripped" "$MODPATH/.tries" "$MODPATH/disable"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for f in post-fs-data.sh service.sh common.sh restart_audio.sh uninstall.sh; do
+for f in post-fs-data.sh service.sh common.sh uninstall.sh; do
   [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
 done
 [ -d "$MODPATH/system/vendor" ] && set_perm_recursive "$MODPATH/system/vendor" 0 0 0755 0644 u:object_r:vendor_file:s0
