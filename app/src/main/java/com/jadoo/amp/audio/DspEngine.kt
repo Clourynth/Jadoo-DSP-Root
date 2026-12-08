@@ -2424,10 +2424,36 @@ class DspEngine {
      * enhancer must come before the limiter, as in attach()).
      */
     fun applyLibraryTube(enabled: Boolean, intensity: Float): Boolean = synchronized(this) {
+        if (loudnessEnhancerUnavailable) return@synchronized false
+        // The enhancer is created even while Tube Warmth is off, so it always
+        // sits ahead of the native effect and toggling Tube never has to
+        // recreate (and re-order) the native effect.
         val wasThere = loudnessEnhancer != null
-        if (enabled && loudnessEnhancerUnavailable) return@synchronized false
-        configureTubeWarmthSaturation(0, enabled, intensity)
-        enabled && !wasThere && loudnessEnhancer != null
+        try {
+            val enhancer = loudnessEnhancer ?: LoudnessEnhancer(0).also {
+                loudnessEnhancer = it
+                loudnessEnhancerSessionId = 0
+            }
+            enhancer.setTargetGain((intensity.coerceIn(0f, 1f) * 400).toInt())
+            enhancer.enabled = enabled
+        } catch (e: Exception) {
+            loudnessEnhancerUnavailable = true
+            loudnessEnhancer = null
+            loudnessEnhancerSessionId = -1
+            Log.e("DspEngine", "Error configuring Tube Warmth saturation", e)
+        }
+        !wasThere && loudnessEnhancer != null
+    }
+
+    /** Releases the library-mode enhancer (mode left or processing off). */
+    fun releaseLibraryTube() = synchronized(this) {
+        try {
+            loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+        } catch (_: Exception) {
+        }
+        loudnessEnhancer = null
+        loudnessEnhancerSessionId = -1
     }
 
     /** The enhancer's gain in dB while it is running, else 0. */

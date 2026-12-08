@@ -54,7 +54,7 @@ jobs:
           path: app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
-      # The KernelSU module (prebuilt arm64 library inside) for Library mode.
+      # The KernelSU module (prebuilt arm and arm64 libraries inside) for Library mode.
       - name: Package the native engine module
         run: |
           mkdir -p dist

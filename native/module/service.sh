@@ -23,8 +23,8 @@ until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 
 # Fallback: if the early mount did not happen, try once more now and restart the
 # audio services so they re-read the configuration.
-if ! lib_visible; then
-  log "service: library not visible after boot, retrying"
+if ! lib_visible || ! xml_visible; then
+  log "service: library or effect entry not visible after boot, applying bind-mount fallback"
   if apply_mounts; then
     sh "$MODDIR/restart_audio.sh"
   fi

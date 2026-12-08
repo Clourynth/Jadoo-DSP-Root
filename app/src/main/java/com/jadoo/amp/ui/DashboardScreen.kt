@@ -307,6 +307,7 @@ private sealed class HelpContent(
     data object LoudnessContour : HelpContent(R.string.dash_name_loudness, R.string.dash_help_loudness_body)
     data object PerAppProfiles : HelpContent(R.string.dash_help_per_app_title, R.string.dash_help_per_app_body)
     data object GainStaging : HelpContent(R.string.dash_help_gs_title, R.string.dash_help_gs_body)
+    data object NativeEngine : HelpContent(R.string.dash_engine_info_title, R.string.dash_engine_info_body)
 }
 
 /**
@@ -2860,7 +2861,7 @@ private fun SettingsScreen(
         // ── Engine (DynamicsProcessing or the native library) ─────────────
         Entrance(2) {
             Column {
-                EngineModeSection()
+                EngineModeSection(onHelpClick = { onHelpRequested(HelpContent.NativeEngine) })
             }
         }
 
@@ -3022,6 +3023,7 @@ private fun HelpDialog(
         // Not DSP features: an ADB instruction and a limiter policy have no
         // mechanism worth drawing.
         HelpContent.GainStaging     -> null
+        HelpContent.NativeEngine    -> null
         HelpContent.DumpPermission  -> null
     }
     val bodyText = stringResource(content.bodyRes)

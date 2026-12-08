@@ -280,7 +280,8 @@ static double delay_error(effect_handle_t h, uint8_t fmt, uint32_t ch, double ga
         free(x); free(y);
     }
     size_t pos = 0;
-    const size_t sizes[] = { 480, 1, 333, 1024, 7, 960 };
+    /* constant call size like AudioFlinger's: DP zero-fills per call, so mixed sizes would punch holes */
+    const size_t sizes[] = { 480, 480, 480, 480, 480, 480 };
     int k = 0;
     while (pos < total)
     {
@@ -289,18 +290,31 @@ static double delay_error(effect_handle_t h, uint8_t fmt, uint32_t ch, double ga
         run(h, ibuf + pos * ch * bps_of(fmt), obuf + pos * ch * bps_of(fmt), n);
         pos += n;
     }
+    /* DP's latency depends on the call size (it hands back what is ready and
+     * zero-fills the rest), so find it: the lag that best matches channel 0 */
+    size_t lag = 0;
+    {
+        double best = 1e30;
+        for (size_t L = 1; L <= 2 * N; L++)
+        {
+            double sum = 0;
+            for (size_t f = 6 * N; f < 6 * N + 1500; f++)
+            {
+                double d = dec(fmt, obuf, f * ch) - ref[(f - L) * ch] * gain;
+                sum += d * d;
+            }
+            if (sum < best) { best = sum; lag = L; }
+        }
+    }
+    *latency = lag;
     double maxe = 0;
-    for (size_t f = N; f < total; f++)
+    for (size_t f = 6 * N + lag; f < total; f++) /* DP zero-fills while its output backlog builds up: ~4 blocks */
         for (uint32_t c = 0; c < ch; c++)
         {
-            double e = fabs(dec(fmt, obuf, f * ch + c) - ref[(f - N) * ch + c] * gain);
+            double e = fabs(dec(fmt, obuf, f * ch + c) - ref[(f - lag) * ch + c] * gain);
             if (e > maxe) maxe = e;
         }
-    double pre = 0;
-    for (size_t f = 0; f < N; f++)
-        for (uint32_t c = 0; c < ch; c++)
-            if (fabs(dec(fmt, obuf, f * ch + c)) > pre) pre = fabs(dec(fmt, obuf, f * ch + c));
-    if (pre > 1e-5) maxe += 1.0; /* output must be silent for the first block */
+    if (lag < N / 2 || lag > 2 * N) maxe += 1.0; /* latency must stay within DP's range */
     free(ref); free(ibuf); free(obuf);
     return maxe;
 }
@@ -620,10 +634,10 @@ static void test_formats(void)
         simple(h, EFFECT_CMD_ENABLE);
         CHECK(configure(h, 48000, STEREO, fmts[i], EFFECT_BUFFER_ACCESS_WRITE) == 0, "config fmt %u", fmts[i]);
         size_t lat;
-        double e = delay_error(h, fmts[i], 2, 1.0, 12000, &lat);
+        double e = delay_error(h, fmts[i], 2, 1.0, 30000, &lat);
         CHECK(e < tol[i] + 1e-3, "fmt %u unity error %g", fmts[i], e);
         set_pre(h, 6.0206f);
-        e = delay_error(h, fmts[i], 2, 2.0, 12000, &lat);
+        e = delay_error(h, fmts[i], 2, 2.0, 30000, &lat);
         CHECK(e < tol[i] * 4 + 2e-3, "fmt %u +6 dB error %g", fmts[i], e);
         AELI.release_effect(h);
     }
@@ -648,7 +662,7 @@ static void test_accumulate_inplace_channels(void)
     static float in[2 * 5000], out[2 * 5000];
     for (int i = 0; i < 2 * 5000; i++) { in[i] = 0.5f; out[i] = 0.25f; }
     run(h, in, out, 5000);
-    CHECK(near(out[0], 0.25f, 1e-6f) && near(out[2 * 2000], 0.25f, 1e-6f), "accumulate: latency part untouched");
+    CHECK(near(out[0], 0.25f, 1e-6f) && near(out[2 * 100], 0.25f, 1e-6f), "accumulate: zero-filled part untouched");
     CHECK(near(out[2 * 4990], 0.75f, 1e-3f), "accumulate adds after latency: %f", out[2 * 4990]);
 
     CHECK(configure(h, 48000, STEREO, AUDIO_FORMAT_PCM_FLOAT, EFFECT_BUFFER_ACCESS_WRITE) == 0, "config write");

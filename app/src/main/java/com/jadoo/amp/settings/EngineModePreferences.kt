@@ -41,7 +41,19 @@ object EngineMode {
 
     @Volatile private var loaded = false
 
-    /** Reads the stored choice once; later calls are no-ops. */
+    /** The choice the user made (null = never chose); kept even while the module is unusable. */
+    @Volatile private var storedChoice: ProcessingMode? = null
+
+    private fun isUsable(p: NativeEngine.State?) =
+        p != null && (p.created || (p.available && !p.outdatedModule))
+
+    /**
+     * Reads the stored choice and checks the module. The Native Engine is only
+     * ever active while a compatible library is detected: without one the mode
+     * is forced to the Android Engine (the stored choice is kept, so it comes
+     * back once the module is usable again). Until the module is detected the
+     * check repeats on the next call.
+     */
     suspend fun load(context: Context) {
         if (loaded) return
         val prefs = try {
@@ -51,22 +63,31 @@ object EngineMode {
         }
         val stored = prefs?.get(KEY)
             ?.let { name -> ProcessingMode.entries.firstOrNull { it.name == name } }
-        // With no stored choice the Native Engine is the default whenever the
-        // module is installed (and current); otherwise the Android Engine.
-        val probe = if (stored == null) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NativeEngine.probe() }
-        } else null
+        // Short retries: right after boot the audio server may not list the effect yet.
+        val usable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            var ok = isUsable(NativeEngine.probe())
+            var tries = 0
+            while (!ok && tries < 2) {
+                kotlinx.coroutines.delay(700)
+                ok = isUsable(NativeEngine.probe())
+                tries++
+            }
+            ok
+        }
         if (loaded) return // a set() raced ahead of the read: it wins
         _frameMs.value = prefs?.get(FRAME_KEY)?.coerceIn(2f, 100f) ?: DEFAULT_FRAME_MS
-        if (stored != null) {
-            _mode.value = stored
-            loaded = true
-        } else {
-            val usable = probe != null && (probe.created || (probe.available && !probe.outdatedModule))
-            _mode.value = if (usable) ProcessingMode.Library else ProcessingMode.Dynamics
-            // Without a module yet the check is repeated on the next load (settings opened).
-            loaded = usable
+        storedChoice = stored
+        // No stored choice: Native Engine is the default whenever the module is usable.
+        _mode.value = if (usable) (stored ?: ProcessingMode.Library) else ProcessingMode.Dynamics
+        loaded = usable
+    }
+
+    /** Called when the module becomes usable after load() found none: restores the user's choice. */
+    fun onModuleUsable() {
+        if (_mode.value == ProcessingMode.Dynamics && (storedChoice ?: ProcessingMode.Library) == ProcessingMode.Library) {
+            _mode.value = ProcessingMode.Library
         }
+        loaded = true
     }
 
     fun setFrameMs(context: Context, ms: Float, scope: CoroutineScope) {
@@ -77,7 +98,10 @@ object EngineMode {
     }
 
     fun set(context: Context, mode: ProcessingMode, scope: CoroutineScope) {
+        // The Native Engine cannot be switched on without a compatible library.
+        if (mode == ProcessingMode.Library && !isUsable(NativeEngine.state.value)) return
         loaded = true
+        storedChoice = mode
         _mode.value = mode
         val app = context.applicationContext
         scope.launch { app.engineDataStore.edit { it[KEY] = mode.name } }

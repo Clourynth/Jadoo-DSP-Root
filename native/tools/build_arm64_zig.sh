@@ -31,14 +31,14 @@ done
 # step 1: compile. Only declarations from the headers are used (types, errno
 # values, prototypes); the object's undefined symbols are checked below.
 $ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
-  -fvisibility=hidden -fno-stack-protector -mno-outline-atomics \
+  -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
   -ffunction-sections -fdata-sections \
   -Wall -Wextra -Ithird_party \
   src/jadoo_fx.c -o $OUT/jadoo_fx.o
 
 # only these may be undefined (all exist in bionic); anything else would fail
 # to load on Android. The compiler may inline some of them, hence a subset test.
-ALLOWED=" __android_log_print calloc exp2f free memcmp memcpy memset "
+ALLOWED=" bcmp __android_log_print calloc exp2f free memcmp memcpy memset "
 for sym in $(nm -u $OUT/jadoo_fx.o | awk '{print $2}'); do
   case "$ALLOWED" in
     *" $sym "*) ;;

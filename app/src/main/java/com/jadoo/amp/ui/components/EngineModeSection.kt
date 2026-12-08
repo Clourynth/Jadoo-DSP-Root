@@ -3,19 +3,12 @@ package com.jadoo.amp.ui.components
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -36,7 +29,7 @@ import com.jadoo.amp.settings.ProcessingMode
  * watches [EngineMode] and does the switching, so this only writes the choice.
  */
 @Composable
-fun EngineModeSection() {
+fun EngineModeSection(onHelpClick: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val mode by EngineMode.mode.collectAsState()
@@ -51,6 +44,7 @@ fun EngineModeSection() {
         }
     }
     val usable = native.created || (native.available && !native.outdatedModule)
+    LaunchedEffect(usable) { if (usable) EngineMode.onModuleUsable() }
     val subtitle = when {
         !library && !usable && native.outdatedModule -> stringResource(R.string.dash_engine_on_outdated)
         !library && !usable -> stringResource(R.string.dash_engine_not_installed)
@@ -60,19 +54,18 @@ fun EngineModeSection() {
         native.available -> stringResource(R.string.dash_engine_on_ready)
         else -> stringResource(R.string.dash_engine_on_missing, native.message)
     }
-    var showInfo by remember { mutableStateOf(false) }
     val frameMs by EngineMode.frameMs.collectAsState()
     GroupHeader(stringResource(R.string.dash_group_engine))
     FeatureGroup {
         SettingToggleRow(
             title = stringResource(R.string.dash_engine_library_title),
             subtitle = subtitle,
-            checked = library,
+            checked = library && usable,
             onCheckedChange = { on ->
                 EngineMode.set(context, if (on) ProcessingMode.Library else ProcessingMode.Dynamics, scope)
             },
-            onHelpClick = { showInfo = true },
-            enabled = usable || library
+            onHelpClick = onHelpClick,
+            enabled = usable
         )
         if (library) {
             // Frame sizes are powers of two, so the slider only has the real stops.
@@ -104,20 +97,6 @@ fun EngineModeSection() {
                 )
             }
         }
-    }
-    if (showInfo) {
-        AlertDialog(
-            onDismissRequest = { showInfo = false },
-            title = { Text(stringResource(R.string.dash_engine_info_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(stringResource(R.string.dash_engine_info_body))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showInfo = false }) { Text(stringResource(android.R.string.ok)) }
-            }
-        )
     }
 }
 

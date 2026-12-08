@@ -14,13 +14,18 @@ TRIES=$(cat "$MODDIR/.tries" 2>/dev/null)
 [ -n "$TRIES" ] || TRIES=0
 if [ "$TRIES" -ge 3 ]; then
   touch "$MODDIR/.tripped"
+  touch "$MODDIR/disable"   # the root manager skips the module from the next boot
   log "3 unstable boots in a row: tripped, not mounting"
   exit 0
 fi
 echo $((TRIES + 1)) > "$MODDIR/.tries"
 
 if [ "$(getprop ro.audio.ignore_effects)" = "true" ]; then
-  log "note: ro.audio.ignore_effects=true, effects may be ignored by the system"
+  resetprop ro.audio.ignore_effects false 2>/dev/null && log "ro.audio.ignore_effects reset to false"
 fi
 
-apply_mounts && log "post-fs-data: mounts applied" || log "post-fs-data: mounts NOT applied"
+# The module's system/ tree is mounted by Magisk / KernelSU / Magic Mount after
+# this script. Here only AML-managed audio_effects files get our entries; the
+# bind-mount fallback runs from service.sh if the tree did not take effect.
+patch_aml_files
+log "post-fs-data: done"

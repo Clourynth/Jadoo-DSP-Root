@@ -684,16 +684,25 @@ class JadooDspService : Service() {
             }
         }
 
+        // Foreground first: the 5 s deadline must not wait for the module probe.
+        startForegroundService()
         // The stored engine mode has to be known before the first attach.
         runBlocking { EngineMode.load(this@JadooDspService) }
         appliedMode = EngineMode.mode.value
         dspEngine.libraryBlocked = libraryMode
-        serviceScope.launch { EngineMode.mode.collect { onProcessingModeChanged(it) } }
+        serviceScope.launch {
+            EngineMode.mode.collect { m ->
+                if (m != appliedMode) {
+                    // Let the switch animation finish before the heavy teardown/attach starts.
+                    delay(350)
+                    onProcessingModeChanged(EngineMode.mode.value)
+                }
+            }
+        }
         serviceScope.launch {
             EngineMode.frameMs.collect { if (libraryMode && _masterEnabled.value) applyLibrary() }
         }
 
-        startForegroundService()
         registerMediaSessionListener()
         restoreSession()
     }
@@ -3227,7 +3236,7 @@ class JadooDspService : Service() {
 
     private fun libraryOff() {
         NativeEngine.stop()
-        dspEngine.applyLibraryTube(false, 0f)
+        dspEngine.releaseLibraryTube()
         dspEngine.libraryState = null
         _dspBypassed.value = true
         scheduleResponseRefresh()
@@ -3317,7 +3326,7 @@ class JadooDspService : Service() {
         scheduleResponseRefresh()
     }
 
-    private fun onProcessingModeChanged(mode: ProcessingMode) {
+    private suspend fun onProcessingModeChanged(mode: ProcessingMode) {
         if (mode == appliedMode) return
         appliedMode = mode
         dspEngine.libraryBlocked = libraryMode
@@ -3330,7 +3339,8 @@ class JadooDspService : Service() {
             if (_masterEnabled.value) applyLibrary()
             scheduleResponseRefresh()
         } else {
-            NativeEngine.stop()
+            // Releasing the effect blocks on the audio server: keep it off the UI thread.
+            withContext(Dispatchers.Default) { NativeEngine.stop() }
             dspEngine.libraryState = null
             if (_masterEnabled.value) resolveAndAttachSession()
         }

@@ -170,7 +170,8 @@ typedef struct
 typedef struct
 {
     float *in;    /* N: previous hop followed by the hop being collected */
-    float *ready; /* H: finished output samples being played out         */
+    float *ring;  /* 4N: finished output samples, DP's cBOutput circular buffer */
+    uint32_t rd, wr, cnt; /* ring read / write index and fill */
     float *tail;  /* H: overlap-add tail of the last block               */
     float *sre, *sim; /* H + 1: spectrum between the first and the last stages */
     uint32_t fill;
@@ -355,7 +356,7 @@ static void fft(const jadoo_t *e, float *re, float *im)
     }
     for (uint32_t len = 2; len <= n; len <<= 1)
     {
-        const uint32_t half = len >> 1, step = n / len;
+        const uint32_t half = len >> 1, step = n >> __builtin_ctz(len);
         for (uint32_t i = 0; i < n; i += len)
         {
             for (uint32_t k = 0; k < half; k++)
@@ -392,7 +393,7 @@ static uint32_t dp_block_size(uint32_t fs, float frameMs)
 
 static size_t chan_stride(const jadoo_t *e)
 {
-    return (size_t)e->block + 2u * e->hop + 2u * ((size_t)e->hop + 1u);
+    return (size_t)e->block + 4u * (size_t)e->block + (size_t)e->hop + 2u * ((size_t)e->hop + 1u);
 }
 
 static void stft_free(jadoo_t *e)
@@ -414,6 +415,7 @@ static void stft_clear(jadoo_t *e)
     for (uint32_t c = 0; c < e->channelCount; c++)
     {
         e->ch[c].fill = 0;
+        e->ch[c].rd = e->ch[c].wr = e->ch[c].cnt = 0;
         e->ch[c].limEnv = 0.0f;
         e->ch[c].limFactor = 1.0f;
         for (int b = 0; b < JADOO_MBC_MAX; b++)
@@ -498,10 +500,10 @@ static int stft_configure(jadoo_t *e)
     {
         float *q = e->chMem + (size_t)c * chan_stride(e);
         e->ch[c].in = q;
-        e->ch[c].ready = q + n;
-        e->ch[c].tail = q + n + h;
-        e->ch[c].sre = q + n + 2u * h;
-        e->ch[c].sim = q + n + 3u * h + 1u;
+        e->ch[c].ring = q + n;
+        e->ch[c].tail = q + 5u * n;
+        e->ch[c].sre = q + 5u * n + h;
+        e->ch[c].sim = q + 5u * n + 2u * h + 1u;
     }
     init_bands(e);
     stft_clear(e);
@@ -814,26 +816,35 @@ static void last_stages(jadoo_t *e, stft_ch_t *st, float linkFactor)
 
     for (uint32_t i = 0; i < h; i++)
     {
-        st->ready[i] = st->tail[i] + re[i];
+        const float v = st->tail[i] + re[i];
         st->tail[i] = re[h + i];
+        if (st->cnt < 4u * n) /* DP drops a write into a full buffer as well */
+        {
+            st->ring[st->wr] = v;
+            if (++st->wr >= 4u * n)
+                st->wr = 0;
+            st->cnt++;
+        }
     }
 }
 
 /* ------------------------------------------------------------- process --- */
-static void process_core(jadoo_t *e, float *buf, size_t frames)
+/* DPFrequency::processSamples, input half: the samples of this call go into the
+ * channel buffers and every complete hop is processed (blocks of the call are
+ * handled in order, exactly as DP's processChannelBuffers does). Output is not
+ * touched here, see drain_core. */
+static void feed_core(jadoo_t *e, const float *buf, size_t frames)
 {
     const uint32_t ch = e->channelCount;
     const uint32_t h = e->hop;
 
     for (size_t f = 0; f < frames; f++)
     {
-        float *fr = buf + f * ch;
+        const float *fr = buf + f * ch;
         for (uint32_t c = 0; c < ch; c++)
         {
             stft_ch_t *st = &e->ch[c];
-            const float out = st->ready[st->fill];
             st->in[h + st->fill] = fr[c];
-            fr[c] = out;
             st->fill++;
         }
         if (e->ch[0].fill == h)
@@ -852,6 +863,41 @@ static void process_core(jadoo_t *e, float *buf, size_t frames)
                 memcpy(e->ch[c].in, e->ch[c].in + h, (size_t)h * sizeof(float));
                 e->ch[c].fill = 0;
             }
+        }
+    }
+}
+
+/* Output half: DP hands back as many frames as every channel has ready (at most
+ * the frames of the call) and puts zeros in front of them for the rest. */
+static size_t available_frames(const jadoo_t *e, size_t frames)
+{
+    size_t a = e->ch[0].cnt;
+    for (uint32_t c = 1; c < e->channelCount; c++)
+        if (e->ch[c].cnt < a)
+            a = e->ch[c].cnt;
+    return a < frames ? a : frames;
+}
+
+/* writes frames [first, first + n) of the call's output; zeros while g < fill */
+static void drain_core(jadoo_t *e, float *buf, size_t first, size_t n, size_t fill)
+{
+    const uint32_t ch = e->channelCount;
+    const uint32_t cap = 4u * e->block;
+    for (size_t f = 0; f < n; f++)
+    {
+        const int zero = (first + f) < fill;
+        for (uint32_t c = 0; c < ch; c++)
+        {
+            stft_ch_t *st = &e->ch[c];
+            float v = 0.0f;
+            if (!zero && st->cnt > 0)
+            {
+                v = st->ring[st->rd];
+                if (++st->rd >= cap)
+                    st->rd = 0;
+                st->cnt--;
+            }
+            buf[f * ch + c] = v;
         }
     }
 }
@@ -1057,16 +1103,41 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
     else
     {
         float tmp[JADOO_CHUNK_SAMPLES];
-        const size_t maxFrames = JADOO_CHUNK_SAMPLES / e->channelCount;
-        for (size_t first = 0; first < frames; first += maxFrames)
+        size_t maxFrames = 0;  /* JADOO_CHUNK_SAMPLES / channelCount without a libgcc division (32-bit ARM) */
+        for (size_t acc = e->channelCount; acc <= JADOO_CHUNK_SAMPLES; acc += e->channelCount) maxFrames++;
+        if (byp)
         {
-            size_t n = frames - first;
-            if (n > maxFrames)
-                n = maxFrames;
-            load_chunk(e, in->raw, tmp, first, n);
-            if (!byp)
-                process_core(e, tmp, n);
-            store_chunk(e, out->raw, tmp, first, n, acc);
+            for (size_t first = 0; first < frames; first += maxFrames)
+            {
+                size_t n = frames - first;
+                if (n > maxFrames)
+                    n = maxFrames;
+                load_chunk(e, in->raw, tmp, first, n);
+                store_chunk(e, out->raw, tmp, first, n, acc);
+            }
+        }
+        else
+        {
+            /* pass 1: all input of the call goes in (in-place buffers are read
+             * completely before any output is written) */
+            for (size_t first = 0; first < frames; first += maxFrames)
+            {
+                size_t n = frames - first;
+                if (n > maxFrames)
+                    n = maxFrames;
+                load_chunk(e, in->raw, tmp, first, n);
+                feed_core(e, tmp, n);
+            }
+            /* pass 2: what is ready comes out, zeros in front for the rest */
+            const size_t fill = frames - available_frames(e, frames);
+            for (size_t first = 0; first < frames; first += maxFrames)
+            {
+                size_t n = frames - first;
+                if (n > maxFrames)
+                    n = maxFrames;
+                drain_core(e, tmp, first, n, fill);
+                store_chunk(e, out->raw, tmp, first, n, acc);
+            }
         }
     }
     /* After DISABLE the framework keeps calling until we answer -ENODATA, so
