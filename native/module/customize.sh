@@ -8,7 +8,7 @@ MODDIR=$MODPATH
 . "$MODPATH/common.sh"
 
 ui_print " "
-ui_print "- JadOO DSP Native Engine v0.8.2"
+ui_print "- JadOO DSP Native Engine v0.8.3"
 ui_print "  Runs the JadOO DSP effect chain (EQ, gains, multiband"
 ui_print "  compressor, post EQ, limiter, bass and exciter) inside its own"
 ui_print "  audio effect library instead of Android DynamicsProcessing."

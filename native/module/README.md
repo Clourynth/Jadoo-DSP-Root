@@ -23,6 +23,6 @@ Android DynamicsProcessing.
 3. In JadOO DSP: Settings, Engine, choose **Native Engine (jadoodsp library)**.
 
 ## Manual audio restart
-`restart_audio.sh` restarts the audio services (audio stops for a second or two). It is never run automatically:
+`restart_audio.sh` restarts the audio services (audio stops for a second or two). `service.sh` runs it once after boot only when the library is not visible; you can also run it manually:
 
     su -c sh /data/adb/modules/jadoodsp_fx/restart_audio.sh

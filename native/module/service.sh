@@ -21,7 +21,14 @@ until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 ) &
 [ -f "$MODDIR/.tripped" ] && exit 0
 
-# Report only (no audio service restart): is everything in place after boot?
+# Fallback: if the early mount did not happen, try once more now and restart the
+# audio services so they re-read the configuration.
+if ! lib_visible; then
+  log "service: library not visible after boot, retrying"
+  if apply_mounts; then
+    sh "$MODDIR/restart_audio.sh"
+  fi
+fi
 log "service: library visible: $(lib_visible && echo yes || echo no), effect entry visible: $(xml_visible && echo yes || echo no)"
 
 # Stable for a minute with audio services alive: clear the failure counter.
