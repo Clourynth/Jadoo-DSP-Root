@@ -46,11 +46,14 @@ fun EngineModeSection() {
     val library = mode == ProcessingMode.Library
     // Find the module without the power switch: ask the audio server for it.
     LaunchedEffect(library) {
-        if (library && !NativeEngine.state.value.created) {
+        if (!NativeEngine.state.value.created) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NativeEngine.probe() }
         }
     }
+    val usable = native.created || (native.available && !native.outdatedModule)
     val subtitle = when {
+        !library && !usable && native.outdatedModule -> stringResource(R.string.dash_engine_on_outdated)
+        !library && !usable -> stringResource(R.string.dash_engine_not_installed)
         !library -> stringResource(R.string.dash_engine_off)
         native.outdatedModule -> stringResource(R.string.dash_engine_on_outdated)
         native.created -> stringResource(R.string.dash_engine_on_ok)
@@ -68,7 +71,8 @@ fun EngineModeSection() {
             onCheckedChange = { on ->
                 EngineMode.set(context, if (on) ProcessingMode.Library else ProcessingMode.Dynamics, scope)
             },
-            onHelpClick = { showInfo = true }
+            onHelpClick = { showInfo = true },
+            enabled = usable || library
         )
         if (library) {
             // Frame sizes are powers of two, so the slider only has the real stops.

@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -292,7 +293,8 @@ fun SettingToggleRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     icon: ImageVector? = null,
-    onHelpClick: (() -> Unit)? = null
+    onHelpClick: (() -> Unit)? = null,
+    enabled: Boolean = true
 ) {
     if (icon != null) {
         FeatureRow(icon, title, subtitle, checked, onCheckedChange, onHelpClick = onHelpClick)
@@ -300,7 +302,8 @@ fun SettingToggleRow(
     }
     Row(
         Modifier.fillMaxWidth().heightIn(min = 64.dp)
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .alpha(if (enabled) 1f else 0.5f)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -314,7 +317,7 @@ fun SettingToggleRow(
                 Icon(Icons.Default.Info, stringResource(R.string.shr_about_title, title), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Switch(checked = checked, onCheckedChange = null, colors = jadooSwitchColors())
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled, colors = jadooSwitchColors())
     }
 }
 

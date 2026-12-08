@@ -61,6 +61,7 @@
     <string name="dash_engine_off">Off: using Android Engine (DynamicsProcessing).</string>
     <string name="dash_engine_on_ok">On: the jadoodsp library is processing the audio.</string>
     <string name="dash_engine_on_ready">On: module installed. It processes while the power button is on.</string>
+    <string name="dash_engine_not_installed">Android Engine (DynamicsProcessing) in use. The Native Engine module is not installed.</string>
     <string name="dash_engine_frame_title">Frame size: %1$s</string>
     <string name="dash_engine_frame_desc">Smaller frames lower the delay but make the low-frequency bands coarser. 42 ms matches the Android Engine.</string>
     <string name="dash_engine_info_title">Android Engine vs Native Engine</string>

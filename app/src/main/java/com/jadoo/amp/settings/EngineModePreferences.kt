@@ -2,6 +2,7 @@ package com.jadoo.amp.settings
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import com.jadoo.amp.audio.NativeEngine
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -49,12 +50,23 @@ object EngineMode {
             null
         }
         val stored = prefs?.get(KEY)
+            ?.let { name -> ProcessingMode.entries.firstOrNull { it.name == name } }
+        // With no stored choice the Native Engine is the default whenever the
+        // module is installed (and current); otherwise the Android Engine.
+        val probe = if (stored == null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NativeEngine.probe() }
+        } else null
         if (loaded) return // a set() raced ahead of the read: it wins
         _frameMs.value = prefs?.get(FRAME_KEY)?.coerceIn(2f, 100f) ?: DEFAULT_FRAME_MS
-        _mode.value = stored
-            ?.let { name -> ProcessingMode.entries.firstOrNull { it.name == name } }
-            ?: ProcessingMode.Dynamics
-        loaded = true
+        if (stored != null) {
+            _mode.value = stored
+            loaded = true
+        } else {
+            val usable = probe != null && (probe.created || (probe.available && !probe.outdatedModule))
+            _mode.value = if (usable) ProcessingMode.Library else ProcessingMode.Dynamics
+            // Without a module yet the check is repeated on the next load (settings opened).
+            loaded = usable
+        }
     }
 
     fun setFrameMs(context: Context, ms: Float, scope: CoroutineScope) {
