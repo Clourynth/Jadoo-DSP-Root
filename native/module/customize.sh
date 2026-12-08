@@ -8,7 +8,7 @@ MODDIR=$MODPATH
 . "$MODPATH/common.sh"
 
 ui_print " "
-ui_print "- JadOO DSP Native Engine v0.8.1"
+ui_print "- JadOO DSP Native Engine v0.8.2"
 ui_print "  Runs the JadOO DSP effect chain (EQ, gains, multiband"
 ui_print "  compressor, post EQ, limiter, bass and exciter) inside its own"
 ui_print "  audio effect library instead of Android DynamicsProcessing."
@@ -102,7 +102,7 @@ fi
 
 rm -f "$MODPATH/.tripped" "$MODPATH/.tries" "$MODPATH/disable"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for f in post-fs-data.sh service.sh common.sh uninstall.sh; do
+for f in post-fs-data.sh service.sh common.sh restart_audio.sh uninstall.sh; do
   [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
 done
 [ -d "$MODPATH/system/vendor" ] && set_perm_recursive "$MODPATH/system/vendor" 0 0 0755 0644 u:object_r:vendor_file:s0
