@@ -27,6 +27,12 @@ attaches it to the global output session (session 0), exactly where the original
 `DynamicsProcessing`. The library is a port of the AOSP `DynamicsProcessing` STFT pipeline, so it follows the
 same block, hop and window rules and the same compressor and limiter formulas.
 
+### Why it exists
+
+`DynamicsProcessing` is created and fed by the framework on behalf of the app, and on some devices this causes
+**audio stuttering**. Moving the same processing into a native effect that the audio system itself loads
+removes the app-side effect framework from the path, which is the problem this engine was built to solve.
+
 The app keeps both engines. You choose one in **Settings → Engine**:
 
 - **Android Engine (DynamicsProcessing):** the original behaviour, no root needed.
@@ -42,7 +48,7 @@ The app keeps both engines. You choose one in **Settings → Engine**:
 | Stutter caused by the effect framework | Possible on some devices | Avoided in the author's testing, not guaranteed |
 | Processing model | AOSP STFT pipeline | Same pipeline, ported to C, output compared with the unmodified AOSP code |
 | Frame size | Fixed (42 ms) | 42 ms by default, adjustable (see notes below) |
-| Audio HAL support | Any | HIDL effect HAL only (AIDL is refused at install) |
+| Audio HAL support | Any | HIDL effect HAL. AIDL is not compatible yet, at least for now |
 | Fallback | None needed | The app falls back to the Android Engine when the module is missing or not usable |
 
 Notes:
@@ -88,7 +94,7 @@ Measured difference to the AOSP code is at float rounding level (about −125 dB
 | Item | Reason |
 |---|---|
 | Effect UUID, name and flags | The library needs an identity of its own, so these cannot match `DynamicsProcessing` |
-| Root and a HIDL effect HAL | Registering an effect library needs a module; AIDL devices are not supported |
+| Root and a HIDL effect HAL | Registering an effect library needs a module. AIDL effect HALs are not compatible yet, at least for now |
 | Tube enhancer always created in library mode | Deliberate change |
 | Adjustable frame size slider | An addition to the original app |
 | Tiny numeric differences (about 1e-6 at most, limiter scenario) | Float rounding and operation order; inaudible |
@@ -99,11 +105,14 @@ The installer detects the audio HAL bitness (as JamesDSP does) and installs the 
 
 | Environment | Status |
 |---|---|
+| HIDL audio effect HAL | Supported |
+| 64-bit audio library (arm64-v8a) | Supported, tested |
+| 32-bit audio library (armeabi-v7a) | Supported; the 32-bit build has not been run on a device yet |
+| AIDL audio effect HAL | Not compatible yet, at least for now. The installer stops before changing anything on such a device |
 | KernelSU Next with Magic Mount-rs | Tested |
 | KernelSU, Magisk, Kitsune Mask | Supported by the installer, not tested by the author |
 | APatch | Not tested |
 | Audio Modification Library (AML) | Detected; other modules' `audio_effects` files get the entry too |
-| AIDL audio effect HAL | Refused at install |
 | Vendor effects such as Dolby Atmos | Kept working in testing: the `audio_effects` files are patched at every boot from the live file and bind-mounted early |
 
 Only one audio mod at a time has been tested.
