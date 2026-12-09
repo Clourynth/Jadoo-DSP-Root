@@ -61,7 +61,7 @@
 #define JADOO_ENGINE_VERSION 7
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
-#define JADOO_CHUNK_SAMPLES 2048 /* samples (frames * channels) converted at a time */
+#define JADOO_CHUNK_SAMPLES 16384 /* samples (frames * channels) converted at a time */
 #define JADOO_MAX_CH 32
 
 /* DPFrequency constants */
