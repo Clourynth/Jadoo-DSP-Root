@@ -162,7 +162,7 @@ Builds are published on the [Releases page](https://github.com/Clourynth/Jadoo-D
 ## License
 
 This project is licensed under the **GNU General Public License v3.0**.
-See <https://www.gnu.org/licenses/gpl-3.0.html>.
+The full text is in [`LICENSE`](LICENSE), copied from the upstream JadOO DSP repository.
 
 Third-party code keeps its own license (Apache-2.0 for the AOSP reference sources and `essential.h`), and the
 license texts are included next to those files.
