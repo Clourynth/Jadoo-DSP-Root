@@ -265,25 +265,23 @@ No protection. Loud songs can clip with several boosts on. Only useful for compa
         <item quantity="other">%1$d features</item>
     </plurals>
     <string name="dash_psy_title">Psychoacoustic Bass (experimental)</string>
-    <string name="dash_psy_switch">Virtual bass</string>
-    <string name="dash_psy_sub_on">On. Adds about 430 ms of delay to all audio: video will be out of sync.</string>
+    <string name="dash_psy_switch">Bass enhancer</string>
+    <string name="dash_psy_sub_on">On. Adds harmonics on top of the original bass. No added delay.</string>
     <string name="dash_psy_sub_off">Off. Experimental, Native Engine only, not part of the original JadOO DSP.</string>
-    <string name="dash_psy_sub_unavailable">Needs the Native Engine with module v0.9.0 or newer.</string>
-    <string name="dash_psy_fc">Crossover frequency: %1$d Hz</string>
-    <string name="dash_psy_fc_desc">Bass below this is replaced by harmonics. Changing it may click briefly.</string>
-    <string name="dash_psy_k">Harmonics: %1$d</string>
-    <string name="dash_psy_k_desc">How many harmonics are generated per bass note.</string>
-    <string name="dash_psy_transient">Transient gain: %1$s dB</string>
-    <string name="dash_psy_transient_desc">Level of the punch of drums and attacks.</string>
-    <string name="dash_psy_harmonic">Harmonic gain: %1$s dB</string>
-    <string name="dash_psy_harmonic_desc">Level of the harmonics of sustained bass notes.</string>
-    <string name="dash_psy_alpha_low">Lower harmonic limit: %1$s dB</string>
-    <string name="dash_psy_alpha_low_desc">Largest harmonic boost allowed at the lowest frequencies.</string>
-    <string name="dash_psy_alpha_high">Upper harmonic limit: %1$s dB</string>
-    <string name="dash_psy_alpha_high_desc">Largest harmonic boost allowed near the crossover. Never above the lower limit.</string>
-    <string name="dash_psy_threshold">Peak threshold: %1$s dB</string>
-    <string name="dash_psy_threshold_desc">Quieter bass peaks than this are ignored.</string>
-    <string name="dash_psy_tau">Smoothing: %1$d ms</string>
-    <string name="dash_psy_tau_desc">How quickly harmonic levels follow the music.</string>
+    <string name="dash_psy_sub_unavailable">Needs the Native Engine with module v0.9.1 or newer.</string>
+    <string name="dash_psy_floor">Source band, low edge: %1$d Hz</string>
+    <string name="dash_psy_floor_desc">Bass below this is not used to make harmonics.</string>
+    <string name="dash_psy_ceil">Source band, high edge: %1$d Hz</string>
+    <string name="dash_psy_ceil_desc">Bass above this is not used to make harmonics. Also sets where the harmonics end (3x this).</string>
+    <string name="dash_psy_final_hp">Harmonics high-pass: %1$d Hz</string>
+    <string name="dash_psy_final_hp_desc">Removes the lowest part of the generated harmonics so they do not muddy the bass.</string>
+    <string name="dash_psy_amount">Amount: %1$s</string>
+    <string name="dash_psy_amount_desc">Level of the generated harmonics.</string>
+    <string name="dash_psy_second">2nd harmonic drive: %1$s</string>
+    <string name="dash_psy_second_desc">How hard the asymmetric stage is driven (even harmonics, warmer).</string>
+    <string name="dash_psy_third">3rd harmonic drive: %1$s</string>
+    <string name="dash_psy_third_desc">How hard the symmetric stage is driven (odd harmonics, harder).</string>
+    <string name="dash_psy_blend">Blend: %1$s</string>
+    <string name="dash_psy_blend_desc">0 = only 2nd harmonic stage, 1 = only 3rd harmonic stage.</string>
     <string name="dash_psy_reset">Reset to defaults</string>
 </resources>

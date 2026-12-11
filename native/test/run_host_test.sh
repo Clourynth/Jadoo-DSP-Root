@@ -4,8 +4,8 @@
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p build
-SRC="src/jadoo_fx.c experimental/virtualbass/vbass.c test/host_test.c"
-FLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -DJADOO_HOST_TEST -Ithird_party -Iexperimental/virtualbass"
+SRC="src/jadoo_fx.c experimental/nldbass/nldbass.c test/host_test.c"
+FLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -DJADOO_HOST_TEST -Ithird_party -Iexperimental/nldbass"
 for CC in gcc clang; do
   for SAN in "-fsanitize=address,undefined -fno-sanitize-recover=undefined" "-fsanitize=undefined -fno-sanitize-recover=undefined" ""; do
     if $CC $FLAGS $SAN $SRC -lm -o build/host_test 2>build/cc.log; then

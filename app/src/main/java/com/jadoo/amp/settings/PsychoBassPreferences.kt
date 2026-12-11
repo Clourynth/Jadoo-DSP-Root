@@ -15,46 +15,41 @@ import kotlinx.coroutines.launch
 private val Context.psyDataStore by preferencesDataStore(name = "psycho_bass")
 
 /**
- * EXPERIMENTAL, not part of the original JadOO DSP. Settings of the hybrid virtual
- * bass (Moliner / Ramo / Valimaki, DAFx-20) that runs inside the Native Engine.
- * Ranges and defaults mirror native/experimental/virtualbass/vbass.h.
+ * EXPERIMENTAL, not part of the original JadOO DSP. Settings of the NLD bass enhancer
+ * (a port of "bankstown", MIT) that runs inside the Native Engine. Ranges and defaults
+ * are those of the original plugin. The hybrid virtual bass (native/experimental/virtualbass)
+ * is kept in the repository but is not used by this build.
  */
 data class PsychoBassSettings(
     val enabled: Boolean = false,
-    val fc: Float = 120f,
-    val k: Int = 3,
-    val transientDb: Float = 10f,
-    val harmonicDb: Float = 0f,
-    val alphaLow: Float = 10f,
-    val alphaHigh: Float = 3f,
-    val thresholdDb: Float = -40f,
-    val tau: Float = 0.05f,
+    val floorHz: Float = 20f,
+    val ceilHz: Float = 200f,
+    val finalHpHz: Float = 200f,
+    val amount: Float = 1f,
+    val satSecond: Float = 1f,
+    val satThird: Float = 1f,
+    val blend: Float = 0.5f,
 ) {
-    fun clamped(): PsychoBassSettings {
-        val low = alphaLow.coerceIn(0f, 60f)
-        return copy(
-            fc = fc.coerceIn(60f, 250f),
-            k = k.coerceIn(1, 6),
-            transientDb = transientDb.coerceIn(-60f, 30f),
-            harmonicDb = harmonicDb.coerceIn(-40f, 30f),
-            alphaLow = low,
-            alphaHigh = alphaHigh.coerceIn(0f, low),
-            thresholdDb = thresholdDb.coerceIn(-90f, -3f),
-            tau = tau.coerceIn(0.005f, 0.3f),
-        )
-    }
+    fun clamped() = copy(
+        floorHz = floorHz.coerceIn(10f, 250f),
+        ceilHz = ceilHz.coerceIn(10f, 250f),
+        finalHpHz = finalHpHz.coerceIn(10f, 250f),
+        amount = amount.coerceIn(0f, 15f),
+        satSecond = satSecond.coerceIn(0f, 15f),
+        satThird = satThird.coerceIn(0f, 15f),
+        blend = blend.coerceIn(0f, 1f),
+    )
 }
 
 object PsychoBass {
     private val ON = booleanPreferencesKey("enabled")
-    private val FC = floatPreferencesKey("fc")
-    private val K = floatPreferencesKey("k")
-    private val TR = floatPreferencesKey("transient_db")
-    private val HA = floatPreferencesKey("harmonic_db")
-    private val AL = floatPreferencesKey("alpha_low")
-    private val AH = floatPreferencesKey("alpha_high")
-    private val TH = floatPreferencesKey("threshold_db")
-    private val TAU = floatPreferencesKey("tau")
+    private val FLOOR = floatPreferencesKey("nld_floor")
+    private val CEIL = floatPreferencesKey("nld_ceil")
+    private val FHP = floatPreferencesKey("nld_final_hp")
+    private val AMT = floatPreferencesKey("nld_amount")
+    private val S2 = floatPreferencesKey("nld_second")
+    private val S3 = floatPreferencesKey("nld_third")
+    private val BL = floatPreferencesKey("nld_blend")
 
     private val _settings = MutableStateFlow(PsychoBassSettings())
     val settings: StateFlow<PsychoBassSettings> = _settings.asStateFlow()
@@ -72,14 +67,13 @@ object PsychoBass {
         val d = PsychoBassSettings()
         _settings.value = PsychoBassSettings(
             enabled = p[ON] ?: d.enabled,
-            fc = p[FC] ?: d.fc,
-            k = (p[K] ?: d.k.toFloat()).toInt(),
-            transientDb = p[TR] ?: d.transientDb,
-            harmonicDb = p[HA] ?: d.harmonicDb,
-            alphaLow = p[AL] ?: d.alphaLow,
-            alphaHigh = p[AH] ?: d.alphaHigh,
-            thresholdDb = p[TH] ?: d.thresholdDb,
-            tau = p[TAU] ?: d.tau,
+            floorHz = p[FLOOR] ?: d.floorHz,
+            ceilHz = p[CEIL] ?: d.ceilHz,
+            finalHpHz = p[FHP] ?: d.finalHpHz,
+            amount = p[AMT] ?: d.amount,
+            satSecond = p[S2] ?: d.satSecond,
+            satThird = p[S3] ?: d.satThird,
+            blend = p[BL] ?: d.blend,
         ).clamped()
         loaded = true
     }
@@ -91,10 +85,8 @@ object PsychoBass {
         val app = context.applicationContext
         scope.launch {
             app.psyDataStore.edit {
-                it[ON] = n.enabled; it[FC] = n.fc; it[K] = n.k.toFloat()
-                it[TR] = n.transientDb; it[HA] = n.harmonicDb
-                it[AL] = n.alphaLow; it[AH] = n.alphaHigh
-                it[TH] = n.thresholdDb; it[TAU] = n.tau
+                it[ON] = n.enabled; it[FLOOR] = n.floorHz; it[CEIL] = n.ceilHz; it[FHP] = n.finalHpHz
+                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend
             }
         }
     }

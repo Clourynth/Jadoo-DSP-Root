@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Low-latency psychoacoustic bass (EXPERIMENTAL, not part of the original JadOO DSP).
+ * A C port of "bankstown" by James Calligeros (MIT, https://github.com/chadmed/bankstown):
+ * band-pass -> saturation -> high-pass -> low-pass, added on top of the unchanged input.
+ * Sample by sample with biquads only, so it adds no latency apart from filter phase.
+ */
+#ifndef JADOO_NLDBASS_H
+#define JADOO_NLDBASS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NLDBASS_MAX_CH 8
+
+typedef struct
+{
+    float floor_hz;  /* 10..250, default 20: harmonics source band, low edge */
+    float ceil_hz;   /* 10..250, default 200: source band high edge (also sets the 3x output low-pass) */
+    float final_hp;  /* 10..250, default 200: high-pass applied to the harmonics */
+    float amount;    /* 0..15, default 1: level of the harmonics */
+    float sat_second;/* 0..15, default 1: drive of the asymmetric (2nd harmonic) stage */
+    float sat_third; /* 0..15, default 1: drive of the symmetric (3rd harmonic) stage */
+    float blend;     /* 0..1, default 0.5: 1 = only symmetric stage, 0 = only asymmetric stage */
+} nldbass_params_t;
+
+typedef struct nldbass nldbass_t;
+
+nldbass_params_t nldbass_default_params(void);
+nldbass_t *nldbass_create(float sample_rate, int channels);
+void nldbass_destroy(nldbass_t *b);
+/* Safe to call between process calls; filter state is kept. */
+void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p);
+/* Interleaved, in place allowed. */
+void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

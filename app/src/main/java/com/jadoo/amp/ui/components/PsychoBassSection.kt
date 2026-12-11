@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
 
 /**
  * EXPERIMENTAL (not part of the original JadOO DSP): the Psychoacoustic Bass group,
- * last on the dashboard. Every knob of the native virtual bass is here.
+ * last on the dashboard. Every knob of the native NLD bass enhancer is here.
  */
 @Composable
 fun PsychoBassSection() {
@@ -55,22 +55,20 @@ fun PsychoBassSection() {
             enabled = usable
         )
         if (usable) {
-            PsyKnob(stringResource(R.string.dash_psy_fc, p.fc.roundToInt()), stringResource(R.string.dash_psy_fc_desc),
-                p.fc, 60f..250f) { v -> upd { it.copy(fc = v.roundToInt().toFloat()) } }
-            PsyKnob(stringResource(R.string.dash_psy_k, p.k), stringResource(R.string.dash_psy_k_desc),
-                p.k.toFloat(), 1f..6f, steps = 4) { v -> upd { it.copy(k = v.roundToInt()) } }
-            PsyKnob(stringResource(R.string.dash_psy_transient, db(p.transientDb)), stringResource(R.string.dash_psy_transient_desc),
-                p.transientDb, -60f..30f) { v -> upd { it.copy(transientDb = v) } }
-            PsyKnob(stringResource(R.string.dash_psy_harmonic, db(p.harmonicDb)), stringResource(R.string.dash_psy_harmonic_desc),
-                p.harmonicDb, -40f..30f) { v -> upd { it.copy(harmonicDb = v) } }
-            PsyKnob(stringResource(R.string.dash_psy_alpha_low, db(p.alphaLow)), stringResource(R.string.dash_psy_alpha_low_desc),
-                p.alphaLow, 0f..60f) { v -> upd { it.copy(alphaLow = v) } }
-            PsyKnob(stringResource(R.string.dash_psy_alpha_high, db(p.alphaHigh)), stringResource(R.string.dash_psy_alpha_high_desc),
-                p.alphaHigh, 0f..60f) { v -> upd { it.copy(alphaHigh = v) } }
-            PsyKnob(stringResource(R.string.dash_psy_threshold, db(p.thresholdDb)), stringResource(R.string.dash_psy_threshold_desc),
-                p.thresholdDb, -90f..-3f) { v -> upd { it.copy(thresholdDb = v) } }
-            PsyKnob(stringResource(R.string.dash_psy_tau, (p.tau * 1000f).roundToInt()), stringResource(R.string.dash_psy_tau_desc),
-                p.tau, 0.005f..0.3f) { v -> upd { it.copy(tau = v) } }
+            PsyKnob(stringResource(R.string.dash_psy_floor, p.floorHz.roundToInt()), stringResource(R.string.dash_psy_floor_desc),
+                p.floorHz, 10f..250f) { v -> upd { it.copy(floorHz = v.roundToInt().toFloat()) } }
+            PsyKnob(stringResource(R.string.dash_psy_ceil, p.ceilHz.roundToInt()), stringResource(R.string.dash_psy_ceil_desc),
+                p.ceilHz, 10f..250f) { v -> upd { it.copy(ceilHz = v.roundToInt().toFloat()) } }
+            PsyKnob(stringResource(R.string.dash_psy_final_hp, p.finalHpHz.roundToInt()), stringResource(R.string.dash_psy_final_hp_desc),
+                p.finalHpHz, 10f..250f) { v -> upd { it.copy(finalHpHz = v.roundToInt().toFloat()) } }
+            PsyKnob(stringResource(R.string.dash_psy_amount, db(p.amount)), stringResource(R.string.dash_psy_amount_desc),
+                p.amount, 0f..15f) { v -> upd { it.copy(amount = v) } }
+            PsyKnob(stringResource(R.string.dash_psy_second, db(p.satSecond)), stringResource(R.string.dash_psy_second_desc),
+                p.satSecond, 0f..15f) { v -> upd { it.copy(satSecond = v) } }
+            PsyKnob(stringResource(R.string.dash_psy_third, db(p.satThird)), stringResource(R.string.dash_psy_third_desc),
+                p.satThird, 0f..15f) { v -> upd { it.copy(satThird = v) } }
+            PsyKnob(stringResource(R.string.dash_psy_blend, db(p.blend)), stringResource(R.string.dash_psy_blend_desc),
+                p.blend, 0f..1f) { v -> upd { it.copy(blend = v) } }
             TextButton(
                 onClick = { upd { PsychoBassSettings(enabled = it.enabled) } },
                 modifier = Modifier.padding(horizontal = 12.dp)
