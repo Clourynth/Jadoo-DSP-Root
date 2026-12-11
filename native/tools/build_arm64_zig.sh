@@ -2,8 +2,8 @@
 # Cross-builds libjadoodsp.so for arm64 Android WITHOUT the Android NDK, using
 # zig as the C compiler/linker (pip install ziglang).
 #
-# The library only needs six bionic symbols (calloc, free, memcpy, memcmp,
-# exp2f, __android_log_print). Empty stub libraries named libc.so / libm.so /
+# The library needs only bionic symbols: calloc, free, memcpy, memcmp, memset,
+# __android_log_print and some libm functions (the psychoacoustic bass design code). Empty stub libraries named libc.so / libm.so /
 # liblog.so are linked so the result carries the right DT_NEEDED entries; the
 # real symbols are resolved by Android's linker at load time. The stubs are
 # build-time only and are NOT shipped. They are passed as files, not -l flags,
@@ -20,11 +20,11 @@ mkdir -p "$OUT" "$STUBS"
 
 # stub libraries (symbol names only)
 echo 'void *calloc(unsigned long a,unsigned long b){return 0;} void free(void*p){} void *memcpy(void*d,const void*s,unsigned long n){return d;} int memcmp(const void*a,const void*b,unsigned long n){return 0;}' > $STUBS/c.c
-echo 'float exp2f(float x){return x;}' > $STUBS/m.c
+for f in acos acosh atan2f atanf ceil ceilf cos cosf cosh exp2f expf floorf log10f log2f lroundf powf sin sinf sqrt; do echo "double $f(double x){return x;}"; done > $STUBS/m.c
 echo 'int __android_log_print(int p,const char*t,const char*f,...){return 0;}' > $STUBS/log.c
 for n in c:libc m:libm log:liblog; do
   src=${n%%:*}; lib=${n##*:}
-  $ZIG -target aarch64-linux-gnu -shared -nostdlib -fno-stack-protector -Wl,-soname,$lib.so \
+  $ZIG -w -target aarch64-linux-gnu -shared -nostdlib -fno-stack-protector -Wl,-soname,$lib.so \
        $STUBS/$src.c -o $STUBS/$lib.so
 done
 
@@ -33,26 +33,30 @@ done
 $ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
   -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
   -ffunction-sections -fdata-sections \
-  -Wall -Wextra -Ithird_party \
+  -Wall -Wextra -Ithird_party -Iexperimental/virtualbass \
   src/jadoo_fx.c -o $OUT/jadoo_fx.o
-
-# only these may be undefined (all exist in bionic); anything else would fail
-# to load on Android. The compiler may inline some of them, hence a subset test.
-ALLOWED=" bcmp __android_log_print calloc exp2f free memcmp memcpy memset "
-for sym in $(nm -u $OUT/jadoo_fx.o | awk '{print $2}'); do
-  case "$ALLOWED" in
-    *" $sym "*) ;;
-    *) echo "unexpected undefined symbol: $sym" >&2; exit 1;;
-  esac
-done
+$ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
+  -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
+  -ffunction-sections -fdata-sections \
+  -Wall -Wextra -Ithird_party -Iexperimental/virtualbass \
+  experimental/virtualbass/vbass.c -o $OUT/vbass.o
 
 # step 2: link without any libc of zig's own
 $ZIG -target aarch64-linux-gnu -shared -nostdlib \
-  $OUT/jadoo_fx.o \
+  $OUT/jadoo_fx.o $OUT/vbass.o \
   $STUBS/liblog.so $STUBS/libm.so $STUBS/libc.so \
   -Wl,--no-as-needed -Wl,--gc-sections -Wl,--build-id=sha1 \
   -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
   -Wl,-soname,libjadoodsp.so \
   -o $OUT/libjadoodsp.so
+# only these may be undefined (all exist in bionic's libc and libm); anything else would fail
+# to load on Android. Checked on the linked library.
+ALLOWED=" bcmp __android_log_print calloc free memcmp memcpy memset acos acosh atan2f atanf ceil ceilf cos cosf cosh exp2f expf floorf log10f log2f lroundf powf sin sinf sqrt "
+for sym in $(nm -D --undefined-only $OUT/libjadoodsp.so | awk 'NF==2{print $2}'); do
+  case "$ALLOWED" in
+    *" $sym "*) ;;
+    *) echo "unexpected undefined symbol: $sym" >&2; exit 1;;
+  esac
+done
 echo "built $OUT/libjadoodsp.so"

@@ -5,7 +5,7 @@ name: Build debug APK
 # build can be read without opening the Actions UI.
 on:
   push:
-    branches: [native-engine]
+    branches: [native-engine, experimental]
   workflow_dispatch:
 
 permissions:

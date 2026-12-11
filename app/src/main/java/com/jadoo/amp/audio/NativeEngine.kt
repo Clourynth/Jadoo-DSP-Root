@@ -41,6 +41,7 @@ object NativeEngine {
     const val PARAM_MBC_BAND = 0x0041
     const val PARAM_POST_EQ = 0x0042
     const val PARAM_FRAME_MS = 0x0050
+    const val PARAM_PSY_BASS = 0x0060
     const val MBC_MAX_BANDS = 32
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
@@ -50,7 +51,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 7
+    const val EXPECTED_VERSION = 8
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -213,6 +214,20 @@ object NativeEngine {
     /** Preferred frame duration in ms (DP's own knob): the block is the next power of two of it. */
     @Synchronized
     fun setFrameMs(ms: Float): Int = writeParam(PARAM_FRAME_MS, floatBytes(ms.coerceIn(2f, 100f)))
+
+    /**
+     * EXPERIMENTAL Psychoacoustic Bass (not part of the original JadOO DSP): nine floats
+     * enabled, fc, K, transient dB, harmonic dB, alpha low, alpha high, threshold dB, tau.
+     */
+    @Synchronized
+    fun setPsychoBass(p: com.jadoo.amp.settings.PsychoBassSettings): Int {
+        val buf = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+        val q = p.clamped()
+        buf.putFloat(if (q.enabled) 1f else 0f)
+        buf.putFloat(q.fc).putFloat(q.k.toFloat()).putFloat(q.transientDb).putFloat(q.harmonicDb)
+        buf.putFloat(q.alphaLow).putFloat(q.alphaHigh).putFloat(q.thresholdDb).putFloat(q.tau)
+        return writeParam(PARAM_PSY_BASS, buf.array())
+    }
 
     /** Number of MBC bands in use (0 = MBC off). The bands themselves go in through [setMbcBand]. */
     @Synchronized

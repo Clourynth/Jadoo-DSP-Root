@@ -40,6 +40,10 @@
  *                             threshold dB, knee dB, noise gate dB, expander ratio, pre dB, post dB  set
  *   0x0042  PostEQ            9 floats: enabled, then 4 x (cutoff Hz, gain dB)  set
  *   0x0050  frame duration    float ms (2..100, default 42): block = smallest pow2 >= ms  set/get
+ *   0x0060  psychoacoustic bass  9 floats: enabled, fc Hz, harmonics K, transient gain dB,
+ *                             harmonic gain dB, alpha low, alpha high (dB/oct), peak threshold dB, tau  set
+ *                             (experimental: hybrid virtual bass, see experimental/virtualbass; it
+ *                             delays the whole signal by about 0.4 s while on)
  *   0x0100  engine version    int32                 get
  *   0x0101  sample rate       int32                 get
  *   0x0102  channel count     int32                 get
@@ -57,8 +61,9 @@
 #include <stdatomic.h>
 
 #include "essential.h"
+#include "../experimental/virtualbass/vbass.h"
 
-#define JADOO_ENGINE_VERSION 7
+#define JADOO_ENGINE_VERSION 8
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
 #define JADOO_CHUNK_SAMPLES 16384 /* samples (frames * channels) converted at a time */
@@ -108,6 +113,7 @@ enum
     JADOO_PARAM_MBC_BAND = 0x0041,
     JADOO_PARAM_POST_EQ = 0x0042,
     JADOO_PARAM_FRAME_MS = 0x0050, /* preferred frame duration, ms (float) */
+    JADOO_PARAM_PSY_BASS = 0x0060, /* psychoacoustic bass table (9 floats) */
     JADOO_PARAM_VERSION = 0x0100,
     JADOO_PARAM_SAMPLE_RATE = 0x0101,
     JADOO_PARAM_CHANNELS = 0x0102,
@@ -181,6 +187,9 @@ typedef struct
 } stft_ch_t;
 
 /* --------------------------------------------------------------- state --- */
+#define JADOO_PSY_FIELDS 8
+#define JADOO_PSY_BLOCK 256 /* frames per mid/side step */
+
 typedef struct
 {
     const struct effect_interface_s *itfe; /* must stay the first member */
@@ -196,6 +205,8 @@ typedef struct
     atomic_uint postReq[JADOO_POST_EQ_BANDS][2];        /* cutoff, gain float bits   */
     atomic_int bypass;
     atomic_uint frameMsBits; /* requested frame duration, ms, float bits */
+    atomic_int psyOn;                     /* psychoacoustic bass requested */
+    atomic_uint psyReq[JADOO_PSY_FIELDS]; /* fc, K, transient dB, harmonic dB, alpha low, alpha high, threshold dB, tau (float bits) */
     uint32_t curBlock;       /* block size currently configured for */
 
     int configured;
@@ -241,6 +252,13 @@ typedef struct
     int wasBypass;
 
     uint32_t processCalls;
+
+    /* psychoacoustic bass (created and freed on the audio thread, like the STFT buffers) */
+    vbass_t *psy;
+    unsigned cPsy[JADOO_PSY_FIELDS];
+    int psyFailed;           /* creation failed for cPsy: do not retry until the request changes */
+    float *psySide;          /* side signal delayed by the bass system's latency (stereo) */
+    size_t psyDelay, psyPos;
 } jadoo_t;
 
 static float bits_to_float(unsigned int b)
@@ -514,6 +532,133 @@ static int stft_configure(jadoo_t *e)
 
 /* Rebuild the factor vectors from the requested parameters. Called at the
  * start of every process() call; does nothing unless a request changed. */
+static void psy_free(jadoo_t *e)
+{
+    vbass_destroy(e->psy);
+    e->psy = NULL;
+    free(e->psySide);
+    e->psySide = NULL;
+    e->psyDelay = e->psyPos = 0;
+    e->psyFailed = 0;
+}
+
+static void psy_fill_params(const jadoo_t *e, vbass_params_t *p)
+{
+    float v[JADOO_PSY_FIELDS];
+    for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+        v[i] = bits_to_float(atomic_load_explicit(&e->psyReq[i], memory_order_relaxed));
+    *p = vbass_default_params();
+    p->fc = v[0];
+    p->harmonics = (int)(v[1] + 0.5f);
+    p->transient_gain_db = v[2];
+    p->harmonic_gain_db = v[3];
+    p->alpha_low_db_oct = v[4];
+    p->alpha_high_db_oct = v[5];
+    p->peak_threshold_db = v[6];
+    p->tau = v[7];
+}
+
+/* Brings the psychoacoustic bass in line with the request. Mono and stereo only. */
+static void psy_refresh(jadoo_t *e)
+{
+    const int want = atomic_load_explicit(&e->psyOn, memory_order_relaxed) != 0 &&
+                     (e->channelCount == 1 || e->channelCount == 2);
+    if (!want)
+    {
+        if (e->psy != NULL || e->psySide != NULL || e->psyFailed)
+            psy_free(e);
+        return;
+    }
+    unsigned now[JADOO_PSY_FIELDS];
+    int changed = 0;
+    for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+    {
+        now[i] = atomic_load_explicit(&e->psyReq[i], memory_order_relaxed);
+        if (now[i] != e->cPsy[i])
+            changed = 1;
+    }
+    if (e->psy == NULL)
+    {
+        if (e->psyFailed && !changed)
+            return;
+        vbass_params_t p;
+        psy_fill_params(e, &p);
+        e->psy = vbass_create(e->sampleRate, &p);
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+            e->cPsy[i] = now[i];
+        if (e->psy == NULL)
+        {
+            e->psyFailed = 1;
+            return;
+        }
+        if (e->channelCount == 2)
+        {
+            e->psyDelay = vbass_latency_samples(e->psy);
+            e->psySide = (float *)calloc(e->psyDelay > 0 ? e->psyDelay : 1, sizeof(float));
+            if (e->psySide == NULL)
+            {
+                psy_free(e);
+                e->psyFailed = 1;
+                return;
+            }
+            e->psyPos = 0;
+        }
+        e->psyFailed = 0;
+        return;
+    }
+    if (changed)
+    {
+        vbass_params_t p;
+        psy_fill_params(e, &p);
+        vbass_set_params(e->psy, &p);
+        if (now[0] != e->cPsy[0])
+            vbass_set_fc(e->psy, p.fc);
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+            e->cPsy[i] = now[i];
+    }
+}
+
+/* tmp holds n interleaved frames. Stereo: the bass system works on the mid signal (L + R) / 2;
+ * the side signal (L - R) / 2 is delayed by the same latency so both stay aligned. */
+static void psy_apply(jadoo_t *e, float *tmp, size_t n)
+{
+    if (e->psy == NULL)
+        return;
+    if (e->channelCount == 1)
+    {
+        vbass_process(e->psy, tmp, tmp, n);
+        return;
+    }
+    if (e->channelCount != 2 || e->psySide == NULL)
+        return;
+    float mid[JADOO_PSY_BLOCK];
+    for (size_t first = 0; first < n; first += JADOO_PSY_BLOCK)
+    {
+        size_t cnt = n - first;
+        if (cnt > JADOO_PSY_BLOCK)
+            cnt = JADOO_PSY_BLOCK;
+        float *f = tmp + first * 2;
+        for (size_t i = 0; i < cnt; i++)
+        {
+            const float l = f[2 * i], r = f[2 * i + 1];
+            mid[i] = 0.5f * (l + r);
+            const float side = 0.5f * (l - r);
+            const float d = e->psySide[e->psyPos];
+            e->psySide[e->psyPos] = side;
+            if (++e->psyPos >= e->psyDelay)
+                e->psyPos = 0;
+            f[2 * i + 1] = d; /* delayed side, combined below */
+        }
+        vbass_process(e->psy, mid, mid, cnt);
+        for (size_t i = 0; i < cnt; i++)
+        {
+            const float d = f[2 * i + 1];
+            f[2 * i] = mid[i] + d;
+            f[2 * i + 1] = mid[i] - d;
+        }
+    }
+}
+
 static void refresh_params(jadoo_t *e)
 {
     const unsigned pre = atomic_load_explicit(&e->preBits, memory_order_relaxed);
@@ -913,6 +1058,13 @@ static void reset_params(jadoo_t *e)
         atomic_store_explicit(&e->postReq[b][0], float_to_bits(20000.0f), memory_order_relaxed);
         atomic_store_explicit(&e->postReq[b][1], float_to_bits(0.0f), memory_order_relaxed);
     }
+    atomic_store_explicit(&e->psyOn, 0, memory_order_relaxed);
+    {
+        const float d[JADOO_PSY_FIELDS] = { 120.0f, 3.0f, 10.0f, 0.0f, 10.0f, 3.0f, -40.0f, 0.05f };
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+            atomic_store_explicit(&e->psyReq[i], float_to_bits(d[i]), memory_order_relaxed);
+    }
+    psy_free(e);
     atomic_store_explicit(&e->bypass, 0, memory_order_relaxed);
     atomic_store_explicit(&e->limThrBits, float_to_bits(JADOO_LIM_DEFAULT_THRESHOLD_DB), memory_order_relaxed);
     for (int c = 0; c < JADOO_EQ_CH; c++)
@@ -1088,10 +1240,16 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
 
     const int byp = atomic_load_explicit(&e->bypass, memory_order_relaxed) != 0;
     if (byp && !e->wasBypass)
+    {
         stft_clear(e); /* restart clean when processing resumes */
+        psy_free(e);
+    }
     e->wasBypass = byp;
     if (!byp)
+    {
         refresh_params(e);
+        psy_refresh(e);
+    }
     e->processCalls++;
 
     if (byp && !acc)
@@ -1126,6 +1284,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                 if (n > maxFrames)
                     n = maxFrames;
                 load_chunk(e, in->raw, tmp, first, n);
+                psy_apply(e, tmp, n);
                 feed_core(e, tmp, n);
             }
             /* pass 2: what is ready comes out, zeros in front for the rest */
@@ -1196,6 +1355,7 @@ static int32_t do_set_config(jadoo_t *e, const effect_config_t *cfg)
     e->channelCount = ch;
     e->format = in->format;
     e->accessMode = out->accessMode;
+    psy_free(e);
     int st = stft_configure(e);
     if (st != 0)
         return st;
@@ -1334,6 +1494,20 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         atomic_store_explicit(&e->frameMsBits, float_to_bits(ms), memory_order_relaxed);
         return 0;
     }
+    case JADOO_PARAM_PSY_BASS:
+    {
+        float v[1 + JADOO_PSY_FIELDS];
+        if (p->vsize != sizeof v)
+            return -EINVAL;
+        memcpy(v, val, sizeof v);
+        for (int i = 0; i < 1 + JADOO_PSY_FIELDS; i++)
+            if (v[i] != v[i])
+                return -EINVAL;
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+            atomic_store_explicit(&e->psyReq[i], float_to_bits(v[1 + i]), memory_order_relaxed);
+        atomic_store_explicit(&e->psyOn, v[0] != 0.0f, memory_order_relaxed);
+        return 0;
+    }
     case JADOO_PARAM_BYPASS:
     {
         int32_t b;
@@ -1445,6 +1619,7 @@ static int32_t fx_command(effect_handle_t self, uint32_t cmdCode, uint32_t cmdSi
         return 0;
 
     case EFFECT_CMD_RESET:
+        psy_free(e);
         stft_clear(e);
         reply_status(replySize, pReplyData, 0);
         return 0;
@@ -1547,6 +1722,7 @@ static int32_t lib_release(effect_handle_t handle)
     if (handle == NULL)
         return -EINVAL;
     LOGI("release");
+    psy_free((jadoo_t *)handle);
     stft_free((jadoo_t *)handle);
     free(handle);
     return 0;

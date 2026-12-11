@@ -162,6 +162,7 @@ import com.jadoo.amp.audio.SurroundMode
 import com.jadoo.amp.settings.SavedEqPreset
 import com.jadoo.amp.ui.components.AppearanceSection
 import com.jadoo.amp.ui.components.EngineModeSection
+import com.jadoo.amp.ui.components.PsychoBassSection
 import com.jadoo.amp.ui.components.LanguageSection
 import com.jadoo.amp.ui.components.Entrance
 import com.jadoo.amp.ui.components.FeatureGroup
@@ -2941,6 +2942,13 @@ private fun SettingsScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 UpdatesCard()
+            }
+        }
+
+        // ── Psychoacoustic Bass (experimental) ────────────────────────────
+        Entrance(7) {
+            Column {
+                PsychoBassSection()
             }
         }
     }

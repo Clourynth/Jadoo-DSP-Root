@@ -264,4 +264,26 @@ No protection. Loud songs can clip with several boosts on. Only useful for compa
         <item quantity="one">%1$d feature</item>
         <item quantity="other">%1$d features</item>
     </plurals>
+    <string name="dash_psy_title">Psychoacoustic Bass (experimental)</string>
+    <string name="dash_psy_switch">Virtual bass</string>
+    <string name="dash_psy_sub_on">On. Adds about 430 ms of delay to all audio: video will be out of sync.</string>
+    <string name="dash_psy_sub_off">Off. Experimental, Native Engine only, not part of the original JadOO DSP.</string>
+    <string name="dash_psy_sub_unavailable">Needs the Native Engine with module v0.9.0 or newer.</string>
+    <string name="dash_psy_fc">Crossover frequency: %1$d Hz</string>
+    <string name="dash_psy_fc_desc">Bass below this is replaced by harmonics. Changing it may click briefly.</string>
+    <string name="dash_psy_k">Harmonics: %1$d</string>
+    <string name="dash_psy_k_desc">How many harmonics are generated per bass note.</string>
+    <string name="dash_psy_transient">Transient gain: %1$s dB</string>
+    <string name="dash_psy_transient_desc">Level of the punch of drums and attacks.</string>
+    <string name="dash_psy_harmonic">Harmonic gain: %1$s dB</string>
+    <string name="dash_psy_harmonic_desc">Level of the harmonics of sustained bass notes.</string>
+    <string name="dash_psy_alpha_low">Lower harmonic limit: %1$s dB</string>
+    <string name="dash_psy_alpha_low_desc">Largest harmonic boost allowed at the lowest frequencies.</string>
+    <string name="dash_psy_alpha_high">Upper harmonic limit: %1$s dB</string>
+    <string name="dash_psy_alpha_high_desc">Largest harmonic boost allowed near the crossover. Never above the lower limit.</string>
+    <string name="dash_psy_threshold">Peak threshold: %1$s dB</string>
+    <string name="dash_psy_threshold_desc">Quieter bass peaks than this are ignored.</string>
+    <string name="dash_psy_tau">Smoothing: %1$d ms</string>
+    <string name="dash_psy_tau_desc">How quickly harmonic levels follow the music.</string>
+    <string name="dash_psy_reset">Reset to defaults</string>
 </resources>

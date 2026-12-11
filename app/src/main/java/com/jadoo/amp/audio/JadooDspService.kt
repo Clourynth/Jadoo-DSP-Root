@@ -688,6 +688,7 @@ class JadooDspService : Service() {
         startForegroundService()
         // The stored engine mode has to be known before the first attach.
         runBlocking { EngineMode.load(this@JadooDspService) }
+        runBlocking { com.jadoo.amp.settings.PsychoBass.load(this@JadooDspService) }
         appliedMode = EngineMode.mode.value
         dspEngine.libraryBlocked = libraryMode
         serviceScope.launch {
@@ -701,6 +702,12 @@ class JadooDspService : Service() {
         }
         serviceScope.launch {
             EngineMode.frameMs.collect { if (libraryMode && _masterEnabled.value) applyLibrary() }
+        }
+
+        serviceScope.launch {
+            com.jadoo.amp.settings.PsychoBass.settings.collect {
+                if (libraryMode && _masterEnabled.value) sendPsychoBass()
+            }
         }
 
         registerMediaSessionListener()
@@ -3212,6 +3219,16 @@ class JadooDspService : Service() {
     private var libPostSent: FloatArray? = null
     private var libPostSentValid = false
     private var libFrameSent: Float? = null
+    private var libPsySent: com.jadoo.amp.settings.PsychoBassSettings? = null
+
+    /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
+    private fun sendPsychoBass() {
+        val st = NativeEngine.state.value
+        if (!st.created || st.outdatedModule) return
+        val p = com.jadoo.amp.settings.PsychoBass.settings.value
+        if (libPsySent == p) return
+        if (NativeEngine.setPsychoBass(p) == 0) libPsySent = p
+    }
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =
         a.cutoffFrequency == b.cutoffFrequency && a.attackTime == b.attackTime &&
@@ -3259,6 +3276,7 @@ class JadooDspService : Service() {
             libMbcSent = emptyList()
             libPostSentValid = false
             libFrameSent = null
+            libPsySent = null
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < libraryRetryAtMs) {
                 _dspBypassed.value = true
@@ -3277,6 +3295,7 @@ class JadooDspService : Service() {
             NativeEngine.setFrameMs(frameMs)
             libFrameSent = frameMs
         }
+        sendPsychoBass()
         val eq = libraryEqCurve()
         val (trimDb, limiterHeadroomDb) = libraryStaging(eq)
         val bluetoothPlan = onBluetoothPlan()

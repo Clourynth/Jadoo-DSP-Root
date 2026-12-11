@@ -698,7 +698,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 7, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 8, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -762,6 +762,89 @@ static void test_protocol_robustness(void)
     AELI.release_effect(h);
 }
 
+
+/* Psychoacoustic bass (experimental): protocol, and that it leaves the 1:1 path alone while off */
+static void test_psy_bass(void)
+{
+    const uint32_t fs = 48000;
+    const size_t frames = 480, calls = 220;
+    float on[9] = { 1, 120.0f, 3.0f, 10.0f, 0.0f, 10.0f, 3.0f, -40.0f, 0.05f };
+    float bad[9] = { 1, 120.0f, 3.0f, 10.0f, 0.0f, 10.0f, 3.0f, -40.0f, 0.05f };
+    bad[2] = NAN;
+
+    effect_handle_t h = ready_float(fs);
+    CHECK(set_param(h, 0x60, on, 36) == 0, "psy bass table accepted");
+    CHECK(set_param(h, 0x60, on, 32) == -EINVAL, "psy bass table of the wrong size refused");
+    CHECK(set_param(h, 0x60, bad, 36) == -EINVAL, "psy bass table with NaN refused");
+    on[0] = 0;
+    CHECK(set_param(h, 0x60, on, 36) == 0, "psy bass off accepted");
+
+    /* reference: the same signal with the feature never touched */
+    static float inbuf[480 * 2], outA[480 * 2 * 220], outB[480 * 2 * 220];
+    effect_handle_t a = ready_float(fs), b = ready_float(fs);
+    set_param(b, 0x60, on, 36); /* explicitly off */
+    unsigned seed = 7;
+    for (size_t c = 0; c < calls; c++)
+    {
+        for (size_t i = 0; i < frames; i++)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            float n = (float)((int)(seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+            float s = 0.3f * sinf((float)(2 * PI * 60.0 * (double)(c * frames + i) / fs)) + 0.05f * n;
+            inbuf[2 * i] = s; inbuf[2 * i + 1] = 0.9f * s;
+        }
+        static float tmpA[480 * 2], tmpB[480 * 2];
+        memcpy(tmpA, inbuf, sizeof inbuf); memcpy(tmpB, inbuf, sizeof inbuf);
+        run(a, tmpA, tmpA, frames); run(b, tmpB, tmpB, frames);
+        memcpy(outA + c * frames * 2, tmpA, sizeof tmpA); memcpy(outB + c * frames * 2, tmpB, sizeof tmpB);
+    }
+    CHECK(memcmp(outA, outB, sizeof outA) == 0, "psy bass off leaves the output bit-identical");
+    AELI.release_effect(a); AELI.release_effect(b);
+
+    /* on: finite output and the 60 Hz fundamental is gone after the bass system's latency */
+    effect_handle_t c = ready_float(fs);
+    on[0] = 1;
+    CHECK(set_param(c, 0x60, on, 36) == 0, "psy bass on");
+    static float sig[480 * 220], res[480 * 220 * 2];
+    for (size_t i = 0; i < frames * calls; i++)
+    {
+        double ph = 2 * PI * 60.0 * (double)i / fs;
+        sig[i] = (float)(0.25 * (sin(ph) + 0.5 * sin(2.0 * ph + 0.3) + 0.33 * sin(3.0 * ph + 0.9) + 0.25 * sin(4.0 * ph)));
+    }
+    int finite = 1;
+    for (size_t k = 0; k < calls; k++)
+    {
+        static float tmp[480 * 2];
+        for (size_t i = 0; i < frames; i++) tmp[2 * i] = tmp[2 * i + 1] = sig[k * frames + i];
+        run(c, tmp, tmp, frames);
+        memcpy(res + k * frames * 2, tmp, sizeof tmp);
+        for (size_t i = 0; i < frames * 2; i++) if (!isfinite(tmp[i]) || fabsf(tmp[i]) > 4.0f) finite = 0;
+    }
+    CHECK(finite, "psy bass output finite and bounded");
+    /* amplitude at 60 Hz over the last second of the left channel vs the input */
+    double re = 0, im = 0, rei = 0, imi = 0; const size_t n = fs, start = frames * calls - n;
+    for (size_t i = 0; i < n; i++)
+    {
+        double ph = 2 * PI * 60.0 * (double)(start + i) / fs, w = 0.5 - 0.5 * cos(2 * PI * (double)i / n);
+        re += w * res[2 * (start + i)] * cos(ph); im += w * res[2 * (start + i)] * sin(ph);
+        rei += w * sig[start + i] * cos(ph); imi += w * sig[start + i] * sin(ph);
+    }
+    double outAmp = sqrt(re * re + im * im), inAmp = sqrt(rei * rei + imi * imi);
+    CHECK(outAmp < 0.05 * inAmp, "60 Hz not removed (out %g, in %g)", outAmp, inAmp);
+
+    /* turning it off again and a reset must not crash or leak (ASan checks) */
+    on[0] = 0;
+    set_param(c, 0x60, on, 36);
+    { static float t2[480 * 2]; run(c, t2, t2, frames); }
+    on[0] = 1;
+    set_param(c, 0x60, on, 36);
+    { static float t2[480 * 2]; run(c, t2, t2, frames); }
+    simple(c, EFFECT_CMD_RESET);
+    { static float t2[480 * 2]; run(c, t2, t2, frames); }
+    AELI.release_effect(c);
+    AELI.release_effect(h);
+}
+
 int main(void)
 {
     test_descriptor();
@@ -775,6 +858,7 @@ int main(void)
     test_formats();
     test_accumulate_inplace_channels();
     test_protocol_robustness();
+    test_psy_bass();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

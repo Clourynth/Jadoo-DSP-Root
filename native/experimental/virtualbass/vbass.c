@@ -68,8 +68,9 @@ static void fft_init(fft_t *f) {
 /* In place. inverse = 1 conjugates the twiddles; no 1/N scaling. */
 static void fft_run(const fft_t *f, cpx *a, int inverse) {
     for (int i = 0; i < VB_N; i++) { int j = f->rev[i]; if (j > i) { cpx t = a[i]; a[i] = a[j]; a[j] = t; } }
-    for (int len = 2; len <= VB_N; len <<= 1) {
-        int half = len >> 1, step = VB_N / len;
+    int step = VB_N >> 1;   /* VB_N / len without a division */
+    for (int len = 2; len <= VB_N; len <<= 1, step >>= 1) {
+        int half = len >> 1;
         for (int i = 0; i < VB_N; i += len) {
             for (int k = 0; k < half; k++) {
                 cpx w = f->tw[k * step];
@@ -88,7 +89,7 @@ static void fft_run(const fft_t *f, cpx *a, int inverse) {
 static void chebwin(double *w, int m, double att) {
     int order = m - 1;
     double beta = cosh(acosh(pow(10.0, att / 20.0)) / order);
-    double *p = (double *)malloc(sizeof(double) * m);
+    double *p = (double *)calloc((size_t)m, sizeof(double));
     for (int k = 0; k < m; k++) {
         double x = beta * cos(PI_D * k / m);
         if (x > 1.0) p[k] = cosh(order * acosh(x));
@@ -96,35 +97,32 @@ static void chebwin(double *w, int m, double att) {
         else p[k] = cos(order * acos(x));
     }
     int n = (m + 1) / 2;
-    double *half = (double *)malloc(sizeof(double) * n);
+    double *half = (double *)calloc((size_t)n, sizeof(double));
     for (int i = 0; i < n; i++) { double s = 0; for (int k = 0; k < m; k++) s += p[k] * cos(2.0 * PI_D * k * i / m); half[i] = s; }
     double mx = 0; for (int i = 0; i < n; i++) if (fabs(half[i]) > mx) mx = fabs(half[i]);
     for (int i = 0; i < n; i++) { w[n - 1 + i] = half[i] / mx; w[n - 1 - i] = half[i] / mx; }
     free(half); free(p);
 }
 
-/* Low-pass FIR, `taps` odd, cutoff in cycles/sample (0..0.5), Chebyshev window. */
-static void fir_lowpass_cheb(float *h, int taps, double cutoff) {
-    double *w = (double *)malloc(sizeof(double) * taps);
-    chebwin(w, taps, 80.0);
+/* Low-pass FIR, `taps` odd, cutoff in cycles/sample (0..0.5), with a precomputed window `w`. */
+static void fir_lowpass_win(float *h, int taps, double cutoff, const float *w) {
     int mid = taps / 2;
     for (int i = 0; i < taps; i++) {
         double t = i - mid;
         double s = (t == 0) ? 2.0 * cutoff : sin(2.0 * PI_D * cutoff * t) / (PI_D * t);
         h[i] = (float)(s * w[i]);
     }
-    free(w);
 }
 
 /* Low-pass FIR with a Kaiser window (decimation filter). Normalised to unity DC gain. */
 static void fir_lowpass_kaiser(float *h, int taps, double cutoff, double beta) {
     int mid = taps / 2; double sum = 0;
-    double *tmp = (double *)malloc(sizeof(double) * taps);
+    double *tmp = (double *)calloc((size_t)taps, sizeof(double));
     for (int i = 0; i < taps; i++) {
         double t = i - mid;
         double s = (t == 0) ? 2.0 * cutoff : sin(2.0 * PI_D * cutoff * t) / (PI_D * t);
         double r = (double)t / mid;
-        double wv = bessel_i0(beta * sqrt(fmax(0.0, 1.0 - r * r))) / bessel_i0(beta);
+        double wv = bessel_i0(beta * sqrt(r * r < 1.0 ? 1.0 - r * r : 0.0)) / bessel_i0(beta);
         tmp[i] = s * wv; sum += tmp[i];
     }
     for (int i = 0; i < taps; i++) h[i] = (float)(tmp[i] / sum);
@@ -137,7 +135,7 @@ typedef struct { int taps; int pos; float *h; float *buf; } fir_t;
 
 static int fir_init(fir_t *f, const float *h, int taps) {
     f->taps = taps; f->pos = 0;
-    f->h = (float *)malloc(sizeof(float) * taps);
+    f->h = (float *)calloc((size_t)taps, sizeof(float));
     f->buf = (float *)calloc((size_t)taps * 2, sizeof(float));
     if (!f->h || !f->buf) return -1;
     memcpy(f->h, h, sizeof(float) * taps);
@@ -182,6 +180,11 @@ struct vbass {
     float *dech;            /* decimation / interpolation taps */
     float *dbuf;            /* doubled input history for the decimation FIR (2*Nh) */
     int dpos;
+    int dphase;             /* time index modulo D (decimation phase) */
+    int started; long long mcur;           /* output time m, valid once started */
+    int lphase; long long ceilcnt;         /* (m + D - 1) mod D and ceil(m / D), kept by counting */
+    float *cheb;            /* Chebyshev window of the fc filters (independent of fc) */
+    int fslot;              /* ring slot of the next STFT frame */
 
     /* decimated-rate STFT */
     fft_t fft;
@@ -376,11 +379,13 @@ static void ola_add(vbass_t *v, int ring, const cpx *spec, long long start) {
 }
 
 /* Called when frame `m` (index into the stream) has been analysed; processes frame m - Lt/2. */
-static void process_frame(vbass_t *v, int m) {
+static int wrap_slot(int x, int n) { if (x < 0) x += n; if (x >= n) x -= n; return x; }   /* x is within [-n, 2n) */
+
+static void process_frame(vbass_t *v, int m, int slot_m) {
     const int Lt = v->Lt, Lf = v->Lf;
     const int mp = m - Lt / 2;
     if (mp < 0) return;
-    const cpx *X = v->xspec + (size_t)(mp % Lt) * VB_BINS;
+    const cpx *X = v->xspec + (size_t)wrap_slot(slot_m - Lt / 2, Lt) * VB_BINS;
 
     float Xs[VB_BINS], Xt[VB_BINS], tmp[128];
     int m_lo = mp - Lt / 2 + 1, m_hi = mp + Lt / 2;
@@ -388,10 +393,10 @@ static void process_frame(vbass_t *v, int m) {
     if (m_hi > m) { m_hi = m; }
     for (int k = 0; k < VB_BINS; k++) {
         int c = 0;
-        for (int mm = m_lo; mm <= m_hi; mm++) tmp[c++] = v->xmag[(size_t)(mm % Lt) * VB_BINS + k];
+        for (int mm = m_lo; mm <= m_hi; mm++) tmp[c++] = v->xmag[(size_t)wrap_slot(slot_m - (m - mm), Lt) * VB_BINS + k];
         Xs[k] = median_small(tmp, c);
     }
-    const float *mag = v->xmag + (size_t)(mp % Lt) * VB_BINS;
+    const float *mag = v->xmag + (size_t)wrap_slot(slot_m - Lt / 2, Lt) * VB_BINS;
     for (int k = 0; k < VB_BINS; k++) {
         int k_lo = k - Lf / 2 + 1, k_hi = k + Lf / 2; if (k_lo < 0) k_lo = 0; if (k_hi > VB_BINS - 1) k_hi = VB_BINS - 1;
         int c = 0; for (int kk = k_lo; kk <= k_hi; kk++) tmp[c++] = mag[kk];
@@ -439,24 +444,37 @@ static void analyse_frame(vbass_t *v) {
     int base = (int)(v->dcount & (VB_N - 1));        /* oldest sample in the circular input buffer */
     for (int n = 0; n < VB_N; n++) { a[n].re = v->inbuf[(base + n) & (VB_N - 1)] * v->win[n]; a[n].im = 0; }
     fft_run(&v->fft, a, 0);
-    int m = v->frames_done;
-    cpx *X = v->xspec + (size_t)(m % v->Lt) * VB_BINS; float *M = v->xmag + (size_t)(m % v->Lt) * VB_BINS;
+    int m = v->frames_done, slot = v->fslot;
+    cpx *X = v->xspec + (size_t)slot * VB_BINS; float *M = v->xmag + (size_t)slot * VB_BINS;
     for (int k = 0; k < VB_BINS; k++) { X[k] = a[k]; M[k] = sqrtf(cabs2(a[k])); }
     v->frames_done++;
-    process_frame(v, m);
+    if (++v->fslot >= v->Lt) v->fslot = 0;
+    process_frame(v, m, slot);
 }
 
 static void feed_decimated(vbass_t *v, float x) {
     v->inbuf[v->dcount & (VB_N - 1)] = x;
     v->dcount++;
-    if (v->dcount >= VB_N && ((v->dcount - VB_N) % VB_HOP) == 0) analyse_frame(v);
+    if (v->dcount >= VB_N && ((v->dcount - VB_N) & (VB_HOP - 1)) == 0) analyse_frame(v);
 }
 
 /* ---------- create / destroy ---------- */
 
+/* high-pass, low-pass and band-pass (fc..4 fc) taps for the given fc, each ord + 1 long */
+static void design_fc_taps(const vbass_t *v, float fc, float *hp, float *lp, float *bp) {
+    const int t = v->ord + 1;
+    float *lp4 = (float *)calloc((size_t)t, sizeof(float));
+    if (!lp4) { for (int i = 0; i < t; i++) { hp[i] = 0; lp[i] = 0; bp[i] = 0; } hp[t / 2] = 1.0f; return; }
+    fir_lowpass_win(lp, t, fc / v->fsd, v->cheb);
+    fir_lowpass_win(lp4, t, 4.0 * fc / v->fsd, v->cheb);
+    for (int i = 0; i < t; i++) { hp[i] = -lp[i]; bp[i] = lp4[i] - lp[i]; }
+    hp[t / 2] += 1.0f;
+    free(lp4);
+}
+
 void vbass_destroy(vbass_t *v) {
     if (!v) return;
-    free(v->xring); free(v->lring); free(v->dech); free(v->dbuf); free(v->xspec); free(v->xmag); free(v->qring);
+    free(v->xring); free(v->lring); free(v->cheb); free(v->dech); free(v->dbuf); free(v->xspec); free(v->xmag); free(v->qring);
     fir_free(&v->hp_final); fir_free(&v->hp_t); fir_free(&v->lp_t); fir_free(&v->bp);
     delay_free(&v->d_sn); delay_free(&v->d_a);
     free(v);
@@ -485,7 +503,7 @@ vbass_t *vbass_create(unsigned sample_rate, const vbass_params_t *params) {
     if (taps > 2047) { taps = 2047; }
     if (v->D == 1) taps = 3;   /* no decimation needed: pass-through low-pass of 0.45*fsd isn't applicable */
     v->Nh = taps; v->G = taps / 2;
-    v->dech = (float *)malloc(sizeof(float) * taps);
+    v->dech = (float *)calloc((size_t)taps, sizeof(float));
     v->dbuf = (float *)calloc((size_t)taps * 2, sizeof(float));
     if (!v->dech || !v->dbuf) goto fail;
     if (v->D == 1) { v->dech[0] = 0; v->dech[1] = 1; v->dech[2] = 0; }
@@ -512,18 +530,20 @@ vbass_t *vbass_create(unsigned sample_rate, const vbass_params_t *params) {
     }
     { int nb = (int)floorf(bark_of(v->fsd * 0.5f)); if (nb < 2) nb = 2; if (nb > VB_MAXBARK) nb = VB_MAXBARK; v->nbark = nb; }
 
-    /* fc filters at the decimated rate (Chebyshev window, order `ord`) */
+    /* fc filters at the decimated rate (Chebyshev window, order `ord`; the window does not depend on fc) */
     {
         int t = v->ord + 1;
-        float *lp = (float *)malloc(sizeof(float) * t), *lp4 = (float *)malloc(sizeof(float) * t), *hp = (float *)malloc(sizeof(float) * t), *bpf = (float *)malloc(sizeof(float) * t);
-        if (!lp || !lp4 || !hp || !bpf) { free(lp); free(lp4); free(hp); free(bpf); goto fail; }
-        fir_lowpass_cheb(lp, t, p.fc / v->fsd);
-        fir_lowpass_cheb(lp4, t, 4.0 * p.fc / v->fsd);
-        for (int i = 0; i < t; i++) { hp[i] = -lp[i]; bpf[i] = lp4[i] - lp[i]; }
-        hp[t / 2] += 1.0f;
-        int bad = fir_init(&v->hp_final, hp, t) | fir_init(&v->hp_t, hp, t) | fir_init(&v->lp_t, lp, t) | fir_init(&v->bp, bpf, t);
+        double *wd = (double *)calloc((size_t)t, sizeof(double));
+        v->cheb = (float *)calloc((size_t)t, sizeof(float));
+        float *tap = (float *)calloc((size_t)t * 3, sizeof(float));
+        if (!wd || !v->cheb || !tap) { free(wd); free(tap); goto fail; }
+        chebwin(wd, t, 80.0);
+        for (int i = 0; i < t; i++) v->cheb[i] = (float)wd[i];
+        free(wd);
+        design_fc_taps(v, p.fc, tap, tap + t, tap + 2 * t);
+        int bad = fir_init(&v->hp_final, tap, t) | fir_init(&v->hp_t, tap, t) | fir_init(&v->lp_t, tap + t, t) | fir_init(&v->bp, tap + 2 * t, t);
         bad |= delay_init(&v->d_sn, v->ord / 2) | delay_init(&v->d_a, v->ord / 2);
-        free(lp); free(lp4); free(hp); free(bpf);
+        free(tap);
         if (bad) goto fail;
     }
 
@@ -545,19 +565,40 @@ void vbass_set_params(vbass_t *v, const vbass_params_t *params) {
     v->p = p;
 }
 
+void vbass_set_fc(vbass_t *v, float fc) {
+    if (!v) return;
+    fc = clampf(fc, 60.0f, 250.0f);
+    if (fc == v->p.fc) return;
+    const int t = v->ord + 1;
+    float *tap = (float *)calloc((size_t)t * 3, sizeof(float));
+    if (!tap) return;
+    design_fc_taps(v, fc, tap, tap + t, tap + 2 * t);
+    memcpy(v->hp_final.h, tap, sizeof(float) * (size_t)t);
+    memcpy(v->hp_t.h, tap, sizeof(float) * (size_t)t);
+    memcpy(v->lp_t.h, tap + t, sizeof(float) * (size_t)t);
+    memcpy(v->bp.h, tap + 2 * t, sizeof(float) * (size_t)t);
+    free(tap);
+    v->p.fc = fc;
+}
+
 size_t vbass_latency_samples(const vbass_t *v) { return v ? v->latency : 0; }
 unsigned long vbass_underruns(const vbass_t *v) { return v ? v->underruns : 0; }
 
 /* ---------- processing ---------- */
 
-static inline float interp_at(vbass_t *v, long long n) {
-    /* zero-stuffed Q (Q[j] at j*D) filtered by D*h, evaluated at full-rate index n */
-    const int D = v->D, Nh = v->Nh;
-    long long jhi = n / D, jlo = (n - (Nh - 1) + D - 1) / D;
-    if (n - (Nh - 1) < 0) jlo = 0;
+/* Zero-stuffed Q (Q[j] sits at j*D) filtered by D*h, evaluated at the full-rate index
+ * n = m + 2G + ord*D. The first and last Q index and the filter offset follow from two counters
+ * that are advanced once per output sample, so no integer division is needed:
+ *   jlo = ord + ceil(m / D), offset of the first tap = 2G - (D - 1) + ((m + D - 1) mod D). */
+static inline float interp_at(vbass_t *v) {
+    const int D = v->D;
+    long long j = (long long)v->ord + v->ceilcnt;
+    int off = 2 * v->G - (D - 1) + v->lphase;
     float acc = 0;
-    if (jhi >= v->qcount) { v->underruns++; if (jhi > v->qcount - 1) jhi = v->qcount - 1; }
-    for (long long j = jlo; j <= jhi; j++) acc += v->qring[j & v->qmask] * v->dech[n - j * D];
+    for (; off >= 0; off -= D, j++) {
+        if (j >= v->qcount) { v->underruns++; break; }
+        acc += v->qring[j & v->qmask] * v->dech[off];
+    }
     return acc * (float)D;
 }
 
@@ -573,12 +614,16 @@ void vbass_process(vbass_t *v, const float *in, float *out, size_t n) {
         const float *b = v->dbuf + pos + Nh;
         float L = 0; for (int i = 0; i < Nh; i++) L += v->dech[i] * b[-i];
         v->lring[T & v->fmask] = L;
-        if (T % D == 0) feed_decimated(v, L);
+        if (v->dphase == 0) feed_decimated(v, L);
+        if (++v->dphase >= D) v->dphase = 0;
 
-        long long m = T - (long long)v->latency;
         float y = 0;
-        if (m >= 0) {
-            y = v->xring[m & v->fmask] - v->lring[(m + v->G) & v->fmask] + interp_at(v, m + 2LL * v->G + (long long)v->ord * D);
+        if (!v->started && T >= (long long)v->latency) { v->started = 1; v->mcur = 0; v->lphase = D - 1; v->ceilcnt = 0; }
+        if (v->started) {
+            const long long m = v->mcur;
+            y = v->xring[m & v->fmask] - v->lring[(m + v->G) & v->fmask] + interp_at(v);
+            v->mcur++;
+            if (++v->lphase >= D) { v->lphase = 0; v->ceilcnt++; }
         }
         out[s] = y;
     }

@@ -21,6 +21,12 @@ static double amp_at(const float *x, size_t a, size_t b, double f, double fs) {
 static double db(double x) { return 20.0 * log10(x + 1e-12); }
 static double rms(const float *x, size_t a, size_t b) { double s = 0; for (size_t i = a; i < b; i++) s += (double)x[i] * x[i]; return sqrt(s / (double)(b - a)); }
 
+static void fir_lowpass_cheb(float *h, int taps, double cutoff) {
+    double *wd = (double *)calloc((size_t)taps, sizeof(double)); float *w = (float *)calloc((size_t)taps, sizeof(float));
+    chebwin(wd, taps, 80.0); for (int i = 0; i < taps; i++) w[i] = (float)wd[i];
+    fir_lowpass_win(h, taps, cutoff, w); free(wd); free(w);
+}
+
 static float *run(unsigned fs, const vbass_params_t *p, const float *x, size_t n, size_t chunk, vbass_t **keep) {
     vbass_t *v = vbass_create(fs, p);
     float *y = (float *)malloc(n * sizeof(float));
@@ -184,6 +190,29 @@ static void test_live_params_and_rates(void) {
     }
 }
 
+static void test_set_fc_live(void) {
+    printf("[fc changed while running]\n");
+    const unsigned fs = 48000; vbass_params_t p = vbass_default_params();
+    size_t n = (size_t)fs * 12; float *x = (float *)malloc(n * 4), *y = (float *)malloc(n * 4);
+    for (size_t i = 0; i < n; i++) { double s = 0; for (int k = 1; k <= 20; k++) s += sin(2 * PI_D * 55.0 * k * i / fs + 0.3 * k * k) / k; x[i] = (float)(0.25 * s); }
+    vbass_t *v = vbass_create(fs, &p);
+    for (size_t i = 0; i < n; i += 480) {
+        if (i == (size_t)fs * 5) vbass_set_fc(v, 90.0f);
+        vbass_process(v, x + i, y + i, (n - i < 480 ? n - i : 480));
+    }
+    size_t lat = vbass_latency_samples(v);
+    int ok = 1; for (size_t i = 0; i < n; i++) if (!isfinite(y[i]) || fabsf(y[i]) > 4.0f) ok = 0;
+    /* before: fc = 120 removes the 2nd harmonic (110 Hz); after: fc = 90 keeps it */
+    size_t a1 = lat + 3 * fs, b1 = a1 + fs, a2 = lat + 9 * fs, b2 = a2 + fs;
+    double h2_before = db(amp_at(y, a1, b1, 110, fs)), h2_after = db(amp_at(y, a2, b2, 110, fs)), f_after = db(amp_at(y, a2, b2, 55, fs));
+    printf("  110 Hz: %.1f dB with fc=120, %.1f dB after switching to fc=90; 55 Hz after: %.1f dB; underruns %lu\n", h2_before, h2_after, f_after, vbass_underruns(v));
+    CHECK(ok, "bad output after set_fc");
+    CHECK(h2_after > h2_before + 15.0, "110 Hz harmonic not restored after lowering fc");
+    CHECK(f_after < -40.0, "fundamental below the new fc not removed");
+    CHECK(vbass_underruns(v) == 0, "underruns after set_fc");
+    vbass_destroy(v); free(x); free(y);
+}
+
 static void test_speed(void) {
     printf("[CPU cost]\n");
     const unsigned fs = 48000; vbass_params_t p = vbass_default_params();
@@ -197,7 +226,7 @@ static void test_speed(void) {
 int main(void) {
     test_window_dump(); test_stft_identity(); test_masks_sum();
     test_passthrough(48000); test_passthrough(44100); test_passthrough(96000);
-    test_bass_tone(); test_missing_fundamental(); test_transients(); test_chunking(); test_live_params_and_rates(); test_speed();
+    test_bass_tone(); test_missing_fundamental(); test_transients(); test_chunking(); test_live_params_and_rates(); test_set_fc_live(); test_speed();
     printf("\n%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

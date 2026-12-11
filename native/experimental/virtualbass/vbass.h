@@ -53,6 +53,10 @@ void     vbass_destroy(vbass_t *v);
 /* Updates the live parameters only (fixed ones in `params` are ignored). */
 void vbass_set_params(vbass_t *v, const vbass_params_t *params);
 
+/* Changes fc while running: redesigns the four fc filters (a little allocation, a few ms) and swaps
+ * their taps. A short transient may be audible at the instant of the change. */
+void vbass_set_fc(vbass_t *v, float fc);
+
 /* in and out may be the same buffer. No allocation. */
 void vbass_process(vbass_t *v, const float *in, float *out, size_t n);
 
