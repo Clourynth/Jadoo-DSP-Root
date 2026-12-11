@@ -3149,22 +3149,30 @@ class JadooDspService : Service() {
         )
         val headroom = if (bluetoothPlan) 0f else dspEngine.limiterOffsetDb(budget, precise)
         val volumeHeadroom = measureVolumeHeadroom()
+        val stageBoost = dspEngine.stageBoostDb(
+            _hiResUpscalerEnabled.value, _dbfbMode.value, _analogBassEnabled.value,
+            _tubeWarmthEnabled.value, _tubeWarmthIntensity.value,
+            _mobileBassEnabled.value, _mobileBassIntensity.value,
+            _harmonicExciterEnabled.value, _harmonicExciterIntensity.value,
+            featureBassExtension(), featureTrebleExtension()
+        )
         val trim = when {
             !precise -> 0f
             bluetoothPlan -> dspEngine.bluetoothTrimDb(left, right, volumeHeadroom)
             _keepFullLoudness.value -> 0f
             else -> dspEngine.levelMatchTrimDb(
                 left, right,
-                dspEngine.stageBoostDb(
-                    _hiResUpscalerEnabled.value, _dbfbMode.value, _analogBassEnabled.value,
-                    _tubeWarmthEnabled.value, _tubeWarmthIntensity.value,
-                    _mobileBassEnabled.value, _mobileBassIntensity.value,
-                    _harmonicExciterEnabled.value, _harmonicExciterIntensity.value,
-                    featureBassExtension(), featureTrebleExtension()
-                ),
+                stageBoost,
                 volumeHeadroom
             )
         }
+        // Psychoacoustic Bass headroom limit (experimental): what is left between the signal that
+        // reaches the effect (at most 10^(-volumeHeadroom/20) of full scale) and full scale after
+        // the staging gain, in linear terms, is all the harmonics may add.
+        val stagedGainDb = if (bluetoothPlan) 0f else dspEngine.levelMatchGainDb(left, right, stageBoost)
+        val effectiveGainDb = (stagedGainDb + trim).coerceAtLeast(0f)
+        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - Math.pow(10.0, -volumeHeadroom / 20.0))
+            .coerceAtLeast(0.0).toFloat()
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
         return trim to headroom
@@ -3221,11 +3229,23 @@ class JadooDspService : Service() {
     private var libFrameSent: Float? = null
     private var libPsySent: com.jadoo.amp.settings.PsychoBassSettings? = null
 
+    /** Linear room (0..1 of full scale) the harmonics may fill, from the last staging pass. */
+    @Volatile private var psyHarmonicRoom = 0f
+
+    /** Largest |harmonic| the NLD stage can produce per unit of Amount (pi / (0.5 + e), see nldbass.c). */
+    private val PSY_HARMONIC_PEAK_PER_AMOUNT = 0.98f
+
     /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
     private fun sendPsychoBass() {
         val st = NativeEngine.state.value
         if (!st.created || st.outdatedModule) return
-        val p = com.jadoo.amp.settings.PsychoBass.settings.value
+        val s = com.jadoo.amp.settings.PsychoBass.settings.value
+        // Hardware headroom limit: no more harmonics than the volume leaves room for, so at full
+        // volume the effect adds nothing and below it uses the room that is there. It depends on
+        // the volume only, never on the signal, so it cannot pump.
+        val p = if (s.headroomLimit)
+            s.copy(amount = minOf(s.amount, psyHarmonicRoom / PSY_HARMONIC_PEAK_PER_AMOUNT))
+        else s
         if (libPsySent == p) return
         if (NativeEngine.setPsychoBass(p) == 0) libPsySent = p
     }
@@ -3295,9 +3315,9 @@ class JadooDspService : Service() {
             NativeEngine.setFrameMs(frameMs)
             libFrameSent = frameMs
         }
-        sendPsychoBass()
         val eq = libraryEqCurve()
         val (trimDb, limiterHeadroomDb) = libraryStaging(eq)
+        sendPsychoBass()
         val bluetoothPlan = onBluetoothPlan()
         val sbc = sbcDynamicsActive()
         val tubeMakeup = if (bluetoothPlan && tubeOn && !dspEngine.tubeEnhancerFailed) DspEngine.BT_TUBE_MAKEUP_DB else 0f

@@ -4,7 +4,7 @@
  * channel (as the original has for L and R) for up to NLDBASS_MAX_CH channels; filter
  * coefficients are updated in place and the filter state is kept (the original rebuilds
  * the filters and resets their state); tanh is built from expf; input is clamped to +-10 and
- * non-finite samples become 0 as in the original. Biquads are the RBJ cookbook
+ * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing. Biquads are the RBJ cookbook
  * Butterworth (Q = 1/sqrt 2) in direct form 2 transposed, like the "biquad" crate.
  */
 #include "nldbass.h"
@@ -36,6 +36,8 @@ struct nldbass
     nldbass_params_t p;
     coef_t c_hp_floor, c_lp_ceil, c_final_hp, c_clamp_lp;
     float sat_k; /* PI / (0.5 + e) */
+    float amt_cur, amt_coef; /* amount is smoothed (about 50 ms) so a step does not click; deviation from bankstown */
+    int amt_init;
     chan_t c[NLDBASS_MAX_CH];
 };
 
@@ -104,6 +106,11 @@ void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p)
     b->p.ceil_hz = clampf(p->ceil_hz, 10.0f, 250.0f);
     b->p.final_hp = clampf(p->final_hp, 10.0f, 250.0f);
     b->p.amount = clampf(p->amount, 0.0f, 15.0f);
+    if (!b->amt_init)
+    {
+        b->amt_cur = b->p.amount;
+        b->amt_init = 1;
+    }
     b->p.sat_second = clampf(p->sat_second, 0.0f, 15.0f);
     b->p.sat_third = clampf(p->sat_third, 0.0f, 15.0f);
     b->p.blend = clampf(p->blend, 0.0f, 1.0f);
@@ -120,6 +127,7 @@ nldbass_t *nldbass_create(float sample_rate, int channels)
     b->fs = sample_rate;
     b->ch = channels;
     b->sat_k = PI_F / (0.5f + 2.71828182845904523536f);
+    b->amt_coef = 1.0f - expf(-1.0f / (0.05f * sample_rate));
     const nldbass_params_t d = nldbass_default_params();
     nldbass_set_params(b, &d);
     return b;
@@ -134,8 +142,11 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
 {
     if (!b)
         return;
-    const float third = b->p.sat_third, second = b->p.sat_second, blend = b->p.blend, amt = b->p.amount;
+    const float third = b->p.sat_third, second = b->p.sat_second, blend = b->p.blend;
     for (unsigned n = 0; n < frames; n++)
+    {
+        b->amt_cur += (b->p.amount - b->amt_cur) * b->amt_coef;
+        const float amt = b->amt_cur;
         for (int k = 0; k < b->ch; k++)
         {
             chan_t *c = &b->c[k];
@@ -151,4 +162,5 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
             out[n * (unsigned)b->ch + (unsigned)k] =
                 biquad(&b->c_clamp_lp, &c->clamp_lp, biquad(&b->c_final_hp, &c->final_hp, o)) + x;
         }
+    }
 }

@@ -55,6 +55,12 @@ fun PsychoBassSection() {
             enabled = usable
         )
         if (usable) {
+            SettingToggleRow(
+                title = stringResource(R.string.dash_psy_limit),
+                subtitle = stringResource(if (p.headroomLimit) R.string.dash_psy_limit_on else R.string.dash_psy_limit_off),
+                checked = p.headroomLimit,
+                onCheckedChange = { on -> upd { it.copy(headroomLimit = on) } }
+            )
             PsyKnob(stringResource(R.string.dash_psy_floor, p.floorHz.roundToInt()), stringResource(R.string.dash_psy_floor_desc),
                 p.floorHz, 10f..250f) { v -> upd { it.copy(floorHz = v.roundToInt().toFloat()) } }
             PsyKnob(stringResource(R.string.dash_psy_ceil, p.ceilHz.roundToInt()), stringResource(R.string.dash_psy_ceil_desc),

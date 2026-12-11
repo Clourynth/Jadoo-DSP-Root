@@ -2020,11 +2020,10 @@ class DspEngine {
      * trims only its vocal bands ([bluetoothTrimDb]) and pays for every other
      * boost in [planBluetoothMbc].
      */
-    internal fun levelMatchTrimDb(
+    internal fun levelMatchGainDb(
         preEqLeftDb: FloatArray,
         preEqRightDb: FloatArray,
-        stageBoostDb: FloatArray,
-        volumeHeadroomDb: Float = 0f
+        stageBoostDb: FloatArray
     ): Float {
         var power = 0.0
         for (i in 0 until EqBands.count) {
@@ -2034,7 +2033,16 @@ class DspEngine {
             val r = preEqRightDb.getOrElse(i) { 0f } + extra
             power += w * (Math.pow(10.0, l / 10.0) + Math.pow(10.0, r / 10.0)) / 2.0
         }
-        val gainDb = (10.0 * kotlin.math.log10(power)).toFloat()
+        return (10.0 * kotlin.math.log10(power)).toFloat()
+    }
+
+    internal fun levelMatchTrimDb(
+        preEqLeftDb: FloatArray,
+        preEqRightDb: FloatArray,
+        stageBoostDb: FloatArray,
+        volumeHeadroomDb: Float = 0f
+    ): Float {
+        val gainDb = levelMatchGainDb(preEqLeftDb, preEqRightDb, stageBoostDb)
         // 0.1 dB steps: a live EQ drag re-runs this every tick, and the input
         // stage has no glide of its own.
         val needed = (gainDb - volumeHeadroomDb.coerceAtLeast(0f)).coerceIn(0f, MAX_AUTO_TRIM_DB)

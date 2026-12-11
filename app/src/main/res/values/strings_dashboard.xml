@@ -268,7 +268,10 @@ No protection. Loud songs can clip with several boosts on. Only useful for compa
     <string name="dash_psy_switch">Bass enhancer</string>
     <string name="dash_psy_sub_on">On. Adds harmonics on top of the original bass. No added delay.</string>
     <string name="dash_psy_sub_off">Off. Experimental, Native Engine only, not part of the original JadOO DSP.</string>
-    <string name="dash_psy_sub_unavailable">Needs the Native Engine with module v0.9.1 or newer.</string>
+    <string name="dash_psy_sub_unavailable">Needs the Native Engine with module v0.9.1 or newer (v0.9.2 for the smooth Amount).</string>
+    <string name="dash_psy_limit">Hardware headroom limit</string>
+    <string name="dash_psy_limit_on">On. Amount is capped by the headroom the system volume leaves: at full volume the bass enhancer adds nothing, at low volume it can use its full Amount. Does not pump.</string>
+    <string name="dash_psy_limit_off">Off. Amount is used as set at every volume, so loud volume can distort.</string>
     <string name="dash_psy_floor">Source band, low edge: %1$d Hz</string>
     <string name="dash_psy_floor_desc">Bass below this is not used to make harmonics.</string>
     <string name="dash_psy_ceil">Source band, high edge: %1$d Hz</string>
