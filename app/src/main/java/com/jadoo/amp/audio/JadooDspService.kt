@@ -3172,7 +3172,7 @@ class JadooDspService : Service() {
         val stagedGainDb = if (bluetoothPlan) 0f else dspEngine.levelMatchGainDb(left, right, stageBoost)
         val effectiveGainDb = (stagedGainDb + trim).coerceAtLeast(0f)
         psySignalPeak = Math.pow(10.0, -volumeHeadroom / 20.0).toFloat()
-        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak).coerceAtLeast(0f)
+        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak.toDouble()).coerceAtLeast(0.0).toFloat()
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
         return trim to headroom
