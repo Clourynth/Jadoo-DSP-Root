@@ -4,7 +4,7 @@
  * channel (as the original has for L and R) for up to NLDBASS_MAX_CH channels; filter
  * coefficients are updated in place and the filter state is kept (the original rebuilds
  * the filters and resets their state); tanh is built from expf; input is clamped to +-10 and
- * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing. Biquads are the RBJ cookbook
+ * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing; an optional soft limiter on the final sum was added. Biquads are the RBJ cookbook
  * Butterworth (Q = 1/sqrt 2) in direct form 2 transposed, like the "biquad" crate.
  */
 #include "nldbass.h"
@@ -86,7 +86,7 @@ static float tanh_f(float x)
 
 nldbass_params_t nldbass_default_params(void)
 {
-    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f };
+    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f };
     return p;
 }
 
@@ -114,6 +114,7 @@ void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p)
     b->p.sat_second = clampf(p->sat_second, 0.0f, 15.0f);
     b->p.sat_third = clampf(p->sat_third, 0.0f, 15.0f);
     b->p.blend = clampf(p->blend, 0.0f, 1.0f);
+    b->p.ceiling = clampf(p->ceiling, 0.0f, 10.0f);
     redesign(b);
 }
 
@@ -143,6 +144,7 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
     if (!b)
         return;
     const float third = b->p.sat_third, second = b->p.sat_second, blend = b->p.blend;
+    const float ceil_hz_c = b->p.ceiling, knee = 0.9f * b->p.ceiling;
     for (unsigned n = 0; n < frames; n++)
     {
         b->amt_cur += (b->p.amount - b->amt_cur) * b->amt_coef;
@@ -159,8 +161,19 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
             if (s <= 0.0f)
                 o += (1.0f - blend) * b->sat_k * tanh_f(s * second);
             o = clampf(o, -10.0f, 10.0f) * amt;
-            out[n * (unsigned)b->ch + (unsigned)k] =
-                biquad(&b->c_clamp_lp, &c->clamp_lp, biquad(&b->c_final_hp, &c->final_hp, o)) + x;
+            float y = biquad(&b->c_clamp_lp, &c->clamp_lp, biquad(&b->c_final_hp, &c->final_hp, o)) + x;
+            if (ceil_hz_c > 0.0f)
+            {
+                /* soft limiter on the sum (deviation from bankstown): identity below the knee */
+                const float a = y < 0.0f ? -y : y;
+                if (a > knee)
+                {
+                    const float room = ceil_hz_c - knee;
+                    const float lim = knee + room * tanh_f((a - knee) / room);
+                    y = y < 0.0f ? -lim : lim;
+                }
+            }
+            out[n * (unsigned)b->ch + (unsigned)k] = y;
         }
     }
 }

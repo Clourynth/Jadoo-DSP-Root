@@ -23,6 +23,8 @@ typedef struct
     float sat_second;/* 0..15, default 1: drive of the asymmetric (2nd harmonic) stage */
     float sat_third; /* 0..15, default 1: drive of the symmetric (3rd harmonic) stage */
     float blend;     /* 0..1, default 0.5: 1 = only symmetric stage, 0 = only asymmetric stage */
+    float ceiling;   /* 0 = off (default). Otherwise a soft limiter on the final sum (dry + harmonics):
+                        untouched below 0.9 * ceiling, smoothly held under ceiling above it. Not in bankstown. */
 } nldbass_params_t;
 
 typedef struct nldbass nldbass_t;

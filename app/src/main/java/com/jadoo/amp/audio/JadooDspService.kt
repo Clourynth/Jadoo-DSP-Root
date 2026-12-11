@@ -3172,6 +3172,7 @@ class JadooDspService : Service() {
         val stagedGainDb = if (bluetoothPlan) 0f else dspEngine.levelMatchGainDb(left, right, stageBoost)
         val effectiveGainDb = (stagedGainDb + trim).coerceAtLeast(0f)
         psySignalPeak = Math.pow(10.0, -volumeHeadroom / 20.0).toFloat()
+        psyCeiling = Math.pow(10.0, -effectiveGainDb / 20.0).toFloat()
         psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak.toDouble()).coerceAtLeast(0.0).toFloat()
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
@@ -3227,13 +3228,16 @@ class JadooDspService : Service() {
     private var libPostSent: FloatArray? = null
     private var libPostSentValid = false
     private var libFrameSent: Float? = null
-    private var libPsySent: com.jadoo.amp.settings.PsychoBassSettings? = null
+    private var libPsySent: Pair<com.jadoo.amp.settings.PsychoBassSettings, Float>? = null
 
     /** Linear room (0..1 of full scale) the harmonics may fill, from the last staging pass. */
     @Volatile private var psyHarmonicRoom = 0f
 
     /** Largest |signal| that reaches the effect (linear, 1 = full scale): the system volume's digital attenuation. */
     @Volatile private var psySignalPeak = 1f
+
+    /** Linear level at the effect that the staged chain turns into full scale (10^(-staging gain / 20)). */
+    @Volatile private var psyCeiling = 1f
 
     /** pi / (0.5 + e): the gain of the NLD stages (see nldbass.c). */
     private val PSY_SAT_K = 0.98f
@@ -3256,8 +3260,12 @@ class JadooDspService : Service() {
             val allowed = if (perUnit > 1e-6) psyHarmonicRoom / perUnit else s.amount.toDouble()
             s.copy(amount = minOf(s.amount.toDouble(), allowed).toFloat().coerceAtLeast(0f))
         } else s
-        if (libPsySent == p) return
-        if (NativeEngine.setPsychoBass(p) == 0) libPsySent = p
+        // Soft limiter on the final sum at the point where the staged chain would reach full scale;
+        // quantised so a slowly drifting value does not resend on every poll.
+        val ceiling = if (s.headroomLimit) (Math.round(psyCeiling * 100f) / 100f).coerceAtLeast(0.05f) else 0f
+        val wire = p to ceiling
+        if (libPsySent == wire) return
+        if (NativeEngine.setPsychoBass(p, ceiling) == 0) libPsySent = wire
     }
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =

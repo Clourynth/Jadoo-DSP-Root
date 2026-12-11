@@ -1,6 +1,6 @@
 id=jadoodsp_fx
 name=JadOO DSP Native Engine
-version=v0.9.2-exp
-versionCode=18
+version=v0.9.3-exp
+versionCode=19
 author=rudrakshchatterjee3-creator, Clourynth
 description=Native Engine for JadOO DSP: runs the JadOO DSP effect chain in its own audio effect library (HIDL audio HAL, 32 and 64 bit).
