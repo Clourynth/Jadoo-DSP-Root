@@ -3244,7 +3244,7 @@ class JadooDspService : Service() {
         // volume the effect adds nothing and below it uses the room that is there. It depends on
         // the volume only, never on the signal, so it cannot pump.
         val p = if (s.headroomLimit)
-            s.copy(amount = minOf(s.amount, psyHarmonicRoom / PSY_HARMONIC_PEAK_PER_AMOUNT))
+            s.copy(amount = minOf(s.amount, psyHarmonicRoom * s.headroomUse / PSY_HARMONIC_PEAK_PER_AMOUNT))
         else s
         if (libPsySent == p) return
         if (NativeEngine.setPsychoBass(p) == 0) libPsySent = p
