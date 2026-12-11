@@ -3171,8 +3171,8 @@ class JadooDspService : Service() {
         // the staging gain, in linear terms, is all the harmonics may add.
         val stagedGainDb = if (bluetoothPlan) 0f else dspEngine.levelMatchGainDb(left, right, stageBoost)
         val effectiveGainDb = (stagedGainDb + trim).coerceAtLeast(0f)
-        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - Math.pow(10.0, -volumeHeadroom / 20.0))
-            .coerceAtLeast(0.0).toFloat()
+        psySignalPeak = Math.pow(10.0, -volumeHeadroom / 20.0).toFloat()
+        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak).coerceAtLeast(0f)
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
         return trim to headroom
@@ -3232,8 +3232,11 @@ class JadooDspService : Service() {
     /** Linear room (0..1 of full scale) the harmonics may fill, from the last staging pass. */
     @Volatile private var psyHarmonicRoom = 0f
 
-    /** Largest |harmonic| the NLD stage can produce per unit of Amount (pi / (0.5 + e), see nldbass.c). */
-    private val PSY_HARMONIC_PEAK_PER_AMOUNT = 0.98f
+    /** Largest |signal| that reaches the effect (linear, 1 = full scale): the system volume's digital attenuation. */
+    @Volatile private var psySignalPeak = 1f
+
+    /** pi / (0.5 + e): the gain of the NLD stages (see nldbass.c). */
+    private val PSY_SAT_K = 0.98f
 
     /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
     private fun sendPsychoBass() {
@@ -3243,9 +3246,16 @@ class JadooDspService : Service() {
         // Hardware headroom limit: no more harmonics than the volume leaves room for, so at full
         // volume the effect adds nothing and below it uses the room that is there. It depends on
         // the volume only, never on the signal, so it cannot pump.
-        val p = if (s.headroomLimit)
-            s.copy(amount = minOf(s.amount, psyHarmonicRoom * s.headroomUse / PSY_HARMONIC_PEAK_PER_AMOUNT))
-        else s
+        val p = if (s.headroomLimit) {
+            // Worst case harmonic peak per unit of Amount: the signal at its largest (psySignalPeak) through
+            // the two saturation stages. The tanh makes it small for a small signal, so at low volume the
+            // Amount may be large, while at full volume (no room) it is zero.
+            val peak = psySignalPeak.toDouble()
+            val perUnit = PSY_SAT_K * (s.blend * kotlin.math.tanh(s.satThird * peak) +
+                (1f - s.blend) * kotlin.math.tanh(s.satSecond * peak))
+            val allowed = if (perUnit > 1e-6) psyHarmonicRoom / perUnit else s.amount.toDouble()
+            s.copy(amount = minOf(s.amount.toDouble(), allowed).toFloat().coerceAtLeast(0f))
+        } else s
         if (libPsySent == p) return
         if (NativeEngine.setPsychoBass(p) == 0) libPsySent = p
     }
