@@ -698,7 +698,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 10, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 11, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -792,6 +792,47 @@ static void test_nldbass_ceiling(void)
     nldbass_process(u, in, a, n); nldbass_process(v, in, b, n);
     CHECK(memcmp(a, b, sizeof a) == 0, "below the knee the limiter is the identity");
     nldbass_destroy(x); nldbass_destroy(y); nldbass_destroy(u); nldbass_destroy(v);
+}
+
+/* Bypass mode 2: only the psychoacoustic bass, no STFT block and so no latency */
+static void test_psy_only(void)
+{
+    const uint32_t fs = 48000;
+    const size_t frames = 480;
+    static float in0[480 * 2], buf[480 * 2];
+    for (size_t i = 0; i < frames; i++)
+    {
+        float s = 0.3f * sinf((float)(2 * PI * 60.0 * (double)i / fs));
+        in0[2 * i] = s; in0[2 * i + 1] = 0.7f * s;
+    }
+    effect_handle_t h = ready_float(fs);
+    CHECK(set_i(h, 0x02, 3) == -EINVAL, "bypass mode 3 refused");
+    CHECK(set_i(h, 0x02, 2) == 0, "bypass mode 2 accepted");
+    float on[9] = { 1, 20.0f, 200.0f, 200.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f }; /* amount 0 */
+    CHECK(set_param(h, 0x60, on, 36) == 0, "psy on with amount 0");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    CHECK(memcmp(buf, in0, sizeof buf) == 0, "psy only, amount 0: output equals input with no delay");
+    on[4] = 1.0f;
+    CHECK(set_param(h, 0x60, on, 36) == 0, "psy on with amount 1");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    double d = 0, e0 = 0;
+    int finite = 1;
+    for (size_t i = 0; i < frames * 2; i++)
+    {
+        if (!(buf[i] - buf[i] == 0.0f)) finite = 0;
+        d += fabs((double)buf[i] - in0[i]); e0 += fabs((double)in0[i]);
+    }
+    CHECK(finite && d > 1e-4 * e0, "psy only, amount 1: first call already carries harmonics (no latency)");
+    /* back to the normal chain: output is delayed by the block (zeros in front), as before */
+    CHECK(set_i(h, 0x02, 0) == 0, "bypass mode 0 accepted");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    double front = 0;
+    for (size_t i = 0; i < 20; i++) front += fabs((double)buf[i]);
+    CHECK(front == 0.0, "chain mode: latency again (zeros in front)");
+    AELI.release_effect(h);
 }
 
 /* Psychoacoustic bass (experimental): protocol, and that it leaves the 1:1 path alone while off */
@@ -902,6 +943,7 @@ int main(void)
     test_accumulate_inplace_channels();
     test_protocol_robustness();
     test_psy_bass();
+    test_psy_only();
     test_nldbass_ceiling();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

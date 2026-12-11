@@ -131,6 +131,7 @@ nldbass_t *nldbass_create(float sample_rate, int channels)
     b->amt_coef = 1.0f - expf(-1.0f / (0.05f * sample_rate));
     const nldbass_params_t d = nldbass_default_params();
     nldbass_set_params(b, &d);
+    b->amt_init = 0; /* the first real set_params call snaps the amount instead of ramping from the default */
     return b;
 }
 

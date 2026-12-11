@@ -29,7 +29,7 @@
  * in third_party/essential.h (Apache-2.0, same source).
  *
  * Parameters (effect_param_t, psize = 4, int32 parameter id):
- *   0x0002  bypass            int32   0 or 1        get/set
+ *   0x0002  bypass            int32   0 chain, 1 bypass, 2 psychoacoustic bass only (no latency)  get/set
  *   0x0010  pre gain, dB      float   [-12, +12]    get/set
  *   0x0011  post gain, dB     float   [-12, +12]    get/set
  *   0x0012  limiter threshold float   dBFS          get/set
@@ -63,7 +63,7 @@
 #include "essential.h"
 #include "../experimental/nldbass/nldbass.h"
 
-#define JADOO_ENGINE_VERSION 10
+#define JADOO_ENGINE_VERSION 11
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
 #define JADOO_CHUNK_SAMPLES 16384 /* samples (frames * channels) converted at a time */
@@ -248,7 +248,7 @@ typedef struct
     int mbOn;
     int postEqOn;
     float outGain;
-    int wasBypass;
+    int lastMode;  /* bypass mode of the previous process call: 0 chain, 1 bypass, 2 psychoacoustic bass only */
 
     uint32_t processCalls;
 
@@ -1183,16 +1183,20 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
         }
     }
 
-    const int byp = atomic_load_explicit(&e->bypass, memory_order_relaxed) != 0;
-    if (byp && !e->wasBypass)
+    const int mode = atomic_load_explicit(&e->bypass, memory_order_relaxed);
+    const int byp = mode == 1;
+    const int psyOnly = mode == 2; /* only the psychoacoustic bass: sample by sample, no STFT block, no latency */
+    if (mode != e->lastMode)
     {
-        stft_clear(e); /* restart clean when processing resumes */
-        psy_free(e);
+        stft_clear(e); /* restart clean when the path changes */
+        if (byp)
+            psy_free(e);
     }
-    e->wasBypass = byp;
+    e->lastMode = mode;
     if (!byp)
     {
-        refresh_params(e);
+        if (!psyOnly)
+            refresh_params(e);
         psy_refresh(e);
     }
     e->processCalls++;
@@ -1208,7 +1212,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
         float tmp[JADOO_CHUNK_SAMPLES];
         size_t maxFrames = 0;  /* JADOO_CHUNK_SAMPLES / channelCount without a libgcc division (32-bit ARM) */
         for (size_t acc = e->channelCount; acc <= JADOO_CHUNK_SAMPLES; acc += e->channelCount) maxFrames++;
-        if (byp)
+        if (byp || psyOnly)
         {
             for (size_t first = 0; first < frames; first += maxFrames)
             {
@@ -1216,6 +1220,8 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                 if (n > maxFrames)
                     n = maxFrames;
                 load_chunk(e, in->raw, tmp, first, n);
+                if (psyOnly)
+                    psy_apply(e, tmp, n);
                 store_chunk(e, out->raw, tmp, first, n, acc);
             }
         }
@@ -1304,7 +1310,7 @@ static int32_t do_set_config(jadoo_t *e, const effect_config_t *cfg)
     int st = stft_configure(e);
     if (st != 0)
         return st;
-    e->wasBypass = 0;
+    e->lastMode = 0;
     LOGI("config: %u Hz, %u ch, fmt %u, acc %u", e->sampleRate, e->channelCount,
          (unsigned)e->format, (unsigned)e->accessMode);
     return 0;
@@ -1459,7 +1465,9 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         if (p->vsize != sizeof b)
             return -EINVAL;
         memcpy(&b, val, sizeof b);
-        atomic_store_explicit(&e->bypass, b != 0, memory_order_relaxed);
+        if (b < 0 || b > 2)
+            return -EINVAL;
+        atomic_store_explicit(&e->bypass, b, memory_order_relaxed);
         return 0;
     }
     default:

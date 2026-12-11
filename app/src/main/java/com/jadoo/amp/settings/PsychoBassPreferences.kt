@@ -31,6 +31,8 @@ data class PsychoBassSettings(
     val blend: Float = 0.5f,
     /** Hardware headroom limit: Amount is capped by the room the system volume leaves. Not sent to the engine as such. */
     val headroomLimit: Boolean = true,
+    /** Safety margin below the worst-case bound, in dB; shrinks only the generated harmonics. */
+    val headroomMarginDb: Float = 3f,
 ) {
     fun clamped() = copy(
         floorHz = floorHz.coerceIn(10f, 250f),
@@ -40,6 +42,7 @@ data class PsychoBassSettings(
         satSecond = satSecond.coerceIn(0f, 15f),
         satThird = satThird.coerceIn(0f, 15f),
         blend = blend.coerceIn(0f, 1f),
+        headroomMarginDb = headroomMarginDb.coerceIn(0f, 12f),
     )
 }
 
@@ -53,6 +56,7 @@ object PsychoBass {
     private val S3 = floatPreferencesKey("nld_third")
     private val BL = floatPreferencesKey("nld_blend")
     private val HL = booleanPreferencesKey("headroom_limit")
+    private val HM = floatPreferencesKey("headroom_margin_db")
 
     private val _settings = MutableStateFlow(PsychoBassSettings())
     val settings: StateFlow<PsychoBassSettings> = _settings.asStateFlow()
@@ -78,6 +82,7 @@ object PsychoBass {
             satThird = p[S3] ?: d.satThird,
             blend = p[BL] ?: d.blend,
             headroomLimit = p[HL] ?: d.headroomLimit,
+            headroomMarginDb = p[HM] ?: d.headroomMarginDb,
         ).clamped()
         loaded = true
     }
@@ -90,7 +95,7 @@ object PsychoBass {
         scope.launch {
             app.psyDataStore.edit {
                 it[ON] = n.enabled; it[FLOOR] = n.floorHz; it[CEIL] = n.ceilHz; it[FHP] = n.finalHpHz
-                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit
+                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit; it[HM] = n.headroomMarginDb
             }
         }
     }

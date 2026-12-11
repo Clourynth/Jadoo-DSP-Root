@@ -61,6 +61,10 @@ fun PsychoBassSection() {
                 checked = p.headroomLimit,
                 onCheckedChange = { on -> upd { it.copy(headroomLimit = on) } }
             )
+            if (p.headroomLimit) {
+                PsyKnob(stringResource(R.string.dash_psy_margin, db(p.headroomMarginDb)), stringResource(R.string.dash_psy_margin_desc),
+                    p.headroomMarginDb, 0f..12f) { v -> upd { it.copy(headroomMarginDb = v) } }
+            }
             PsyKnob(stringResource(R.string.dash_psy_floor, p.floorHz.roundToInt()), stringResource(R.string.dash_psy_floor_desc),
                 p.floorHz, 10f..250f) { v -> upd { it.copy(floorHz = v.roundToInt().toFloat()) } }
             PsyKnob(stringResource(R.string.dash_psy_ceil, p.ceilHz.roundToInt()), stringResource(R.string.dash_psy_ceil_desc),

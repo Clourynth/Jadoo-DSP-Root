@@ -51,7 +51,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 10
+    const val EXPECTED_VERSION = 11
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -260,6 +260,12 @@ object NativeEngine {
     @Synchronized
     fun setBypass(bypass: Boolean): Int {
         return writeParam(PARAM_BYPASS, intBytes(if (bypass) 1 else 0))
+    }
+
+    /** 0 = full chain, 1 = bypass, 2 = only the psychoacoustic bass (no STFT block, no latency). */
+    @Synchronized
+    fun setBypassMode(mode: Int): Int {
+        return writeParam(PARAM_BYPASS, intBytes(mode.coerceIn(0, 2)))
     }
 
     /** Diagnostic counters kept by the library; null when the effect is not running. */

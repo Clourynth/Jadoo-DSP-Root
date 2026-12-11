@@ -705,8 +705,13 @@ class JadooDspService : Service() {
         }
 
         serviceScope.launch {
+            var lastEnabled: Boolean? = null
             com.jadoo.amp.settings.PsychoBass.settings.collect {
-                if (libraryMode && _masterEnabled.value) sendPsychoBass()
+                if (libraryMode && _masterEnabled.value) {
+                    // turning it on or off changes which engine path runs (bypass / psy only / chain)
+                    if (lastEnabled != null && lastEnabled != it.enabled) applyLibrary() else sendPsychoBass()
+                }
+                lastEnabled = it.enabled
             }
         }
 
@@ -3257,7 +3262,9 @@ class JadooDspService : Service() {
             val peak = psySignalPeak.toDouble()
             val perUnit = PSY_SAT_K * (s.blend * kotlin.math.tanh(s.satThird * peak) +
                 (1f - s.blend) * kotlin.math.tanh(s.satSecond * peak))
-            val allowed = if (perUnit > 1e-6) psyHarmonicRoom / perUnit else s.amount.toDouble()
+            // Safety margin: only the room of the generated harmonics shrinks; the original signal is not touched.
+            val room = psyHarmonicRoom * Math.pow(10.0, -s.headroomMarginDb / 20.0)
+            val allowed = if (perUnit > 1e-6) room / perUnit else s.amount.toDouble()
             s.copy(amount = minOf(s.amount.toDouble(), allowed).toFloat().coerceAtLeast(0f))
         } else s
         // Soft limiter on the final sum at the point where the staged chain would reach full scale;
@@ -3374,8 +3381,11 @@ class JadooDspService : Service() {
 
         // Nothing configured: true bypass, like DspEngine releasing the effect.
         val active = hasActiveDspFeatures()
-        NativeEngine.setBypass(!active)
-        _dspBypassed.value = !active
+        // Only the psychoacoustic bass: engine mode 2 runs it sample by sample, without the STFT block
+        // (so no frame latency) and without the rest of the chain.
+        val psyOnly = !active && com.jadoo.amp.settings.PsychoBass.settings.value.enabled
+        NativeEngine.setBypassMode(if (active) 0 else if (psyOnly) 2 else 1)
+        _dspBypassed.value = !active && !psyOnly
         dspEngine.libraryState = if (active) DspEngine.LibraryState(
             left, right, plan, postEq,
             inputDb + postDb + dspEngine.libraryTubeGainDb()
