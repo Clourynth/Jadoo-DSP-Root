@@ -35,7 +35,7 @@ data class PsychoBassSettings(
     val headroomMarginDb: Float = 3f,
     /** Bass leveler: slowly lifts weak bass up to a target, never above what the headroom limit allows. */
     val levelerEnabled: Boolean = false,
-    /** Target bass level at full system volume, dBFS (the app shifts it with the volume). */
+    /** Target bass level (RMS, dBFS) at the effect. */
     val levelTargetDb: Float = -30f,
     val levelMaxDb: Float = 9f,
 ) {

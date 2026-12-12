@@ -3273,8 +3273,9 @@ class JadooDspService : Service() {
             s.copy(amount = minOf(s.amount.toDouble(), allowed).toFloat().coerceAtLeast(0f))
         } else s
         // Bass leveler: its largest boost is whatever the same worst-case bound still allows with the
-        // Amount in use, so the hardware headroom limit stays the master. The target moves with the
-        // volume because the effect sees the signal after the system volume.
+        // Amount in use, so the hardware headroom limit stays the master. The target is the bass level
+        // at the effect and is NOT shifted with the volume: on this phone (MediaTek) the volume may be applied
+        // after the effect, and a shifted target then never asked for any boost.
         var levelMax = 0f
         if (s.levelerEnabled) {
             val userMax = s.levelMaxDb.toDouble()
@@ -3291,7 +3292,7 @@ class JadooDspService : Service() {
                 }
             }
         }
-        val levelTarget = (Math.round((s.levelTargetDb - psyHeadroomDb) * 2f) / 2f).coerceIn(-90f, 0f)
+        val levelTarget = (Math.round(s.levelTargetDb * 2f) / 2f).coerceIn(-90f, 0f)
         val levelMaxQ = Math.round(levelMax * 10f) / 10f
         // Soft limiter on the final sum at the point where the staged chain would reach full scale;
         // quantised so a slowly drifting value does not resend on every poll.

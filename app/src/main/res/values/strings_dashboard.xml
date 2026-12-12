@@ -278,7 +278,7 @@ No protection. Loud songs can clip with several boosts on. Only useful for compa
     <string name="dash_psy_leveler_on">On. Slowly lifts weak bass up to the target, only within what the headroom limit allows. It shares that room with Amount, so it works best when Amount is below the limit. Never cuts, no added delay.</string>
     <string name="dash_psy_leveler_off">Off. Weak bass in quiet songs gets few harmonics.</string>
     <string name="dash_psy_level_target">Leveler target: %1$s dB</string>
-    <string name="dash_psy_level_target_desc">Bass level (at full volume) the leveler aims for. Higher means more lift.</string>
+    <string name="dash_psy_level_target_desc">Bass level the leveler aims for (typical music bass is around -25 dB). Higher means more lift.</string>
     <string name="dash_psy_level_max">Leveler maximum boost: %1$s dB</string>
     <string name="dash_psy_level_max_desc">Largest lift it may apply. Lower is more natural.</string>
     <string name="dash_psy_floor">Source band, low edge: %1$d Hz</string>
