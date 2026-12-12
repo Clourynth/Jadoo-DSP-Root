@@ -91,6 +91,11 @@ fun PsychoBassSection() {
                 p.satThird, 0f..15f) { v -> upd { it.copy(satThird = v) } }
             PsyKnob(stringResource(R.string.dash_psy_blend, db(p.blend)), stringResource(R.string.dash_psy_blend_desc),
                 p.blend, 0f..1f) { v -> upd { it.copy(blend = v) } }
+            PsyKnob(
+                if (p.dryCutoffHz < 10f) stringResource(R.string.dash_psy_dry_off) else stringResource(R.string.dash_psy_dry, p.dryCutoffHz.roundToInt()),
+                stringResource(R.string.dash_psy_dry_desc),
+                p.dryCutoffHz, 0f..150f
+            ) { v -> upd { it.copy(dryCutoffHz = v.roundToInt().toFloat()) } }
             TextButton(
                 onClick = { upd { PsychoBassSettings(enabled = it.enabled) } },
                 modifier = Modifier.padding(horizontal = 12.dp)

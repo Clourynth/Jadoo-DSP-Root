@@ -25,6 +25,8 @@ typedef struct
     float blend;     /* 0..1, default 0.5: 1 = only symmetric stage, 0 = only asymmetric stage */
     float ceiling;   /* 0 = off (default). Otherwise a soft limiter on the final sum (dry + harmonics):
                         untouched below 0.9 * ceiling, smoothly held under ceiling above it. Not in bankstown. */
+    float dry_hp_hz;    /* 0 = off (default), else 10..250: high-pass on the original (dry) signal added to the output.
+                           The harmonics are still made from the unfiltered input. Not in bankstown. */
     float lv_target_db; /* -90..0, default -30: bass level (RMS, dBFS, as seen by the effect) the leveler aims for */
     float lv_max_db;    /* 0..24, default 0 = leveler off: largest boost it may apply; it only boosts, never cuts */
 } nldbass_params_t;

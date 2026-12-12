@@ -4,7 +4,7 @@
  * channel (as the original has for L and R) for up to NLDBASS_MAX_CH channels; filter
  * coefficients are updated in place and the filter state is kept (the original rebuilds
  * the filters and resets their state); tanh is built from expf; input is clamped to +-10 and
- * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing; an optional soft limiter on the final sum and a slow boost-only bass leveler were added. Biquads are the RBJ cookbook
+ * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing; an optional soft limiter on the final sum and a slow boost-only bass leveler and an optional high-pass on the dry signal were added. Biquads are the RBJ cookbook
  * Butterworth (Q = 1/sqrt 2) in direct form 2 transposed, like the "biquad" crate.
  */
 #include "nldbass.h"
@@ -28,7 +28,7 @@ typedef struct
 
 typedef struct
 {
-    state_t hp_floor, lp_ceil, final_hp, clamp_lp;
+    state_t hp_floor, lp_ceil, final_hp, clamp_lp, dry_hp;
 } chan_t;
 
 struct nldbass
@@ -36,7 +36,7 @@ struct nldbass
     float fs;
     int ch;
     nldbass_params_t p;
-    coef_t c_hp_floor, c_lp_ceil, c_final_hp, c_clamp_lp;
+    coef_t c_hp_floor, c_lp_ceil, c_final_hp, c_clamp_lp, c_dry_hp;
     float sat_k; /* PI / (0.5 + e) */
     float amt_cur, amt_coef; /* amount is smoothed (about 50 ms) so a step does not click; deviation from bankstown */
     int amt_init;
@@ -95,7 +95,7 @@ static float tanh_f(float x)
 
 nldbass_params_t nldbass_default_params(void)
 {
-    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, -30.0f, 0.0f };
+    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f };
     return p;
 }
 
@@ -105,6 +105,8 @@ static void redesign(nldbass_t *b)
     b->c_lp_ceil = design(0, b->p.ceil_hz, b->fs);
     b->c_final_hp = design(1, b->p.final_hp, b->fs);
     b->c_clamp_lp = design(0, b->p.ceil_hz * 3.0f, b->fs);
+    /* the dry high-pass keeps running (at 10 Hz) while it is off, so its state is warm when it is switched on */
+    b->c_dry_hp = design(1, b->p.dry_hp_hz > 0.0f ? b->p.dry_hp_hz : 10.0f, b->fs);
 }
 
 void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p)
@@ -124,6 +126,7 @@ void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p)
     b->p.sat_third = clampf(p->sat_third, 0.0f, 15.0f);
     b->p.blend = clampf(p->blend, 0.0f, 1.0f);
     b->p.ceiling = clampf(p->ceiling, 0.0f, 10.0f);
+    b->p.dry_hp_hz = p->dry_hp_hz <= 0.0f ? 0.0f : clampf(p->dry_hp_hz, 10.0f, 250.0f);
     b->p.lv_target_db = clampf(p->lv_target_db, -90.0f, 0.0f);
     b->p.lv_max_db = clampf(p->lv_max_db, 0.0f, 24.0f);
     redesign(b);
@@ -168,6 +171,7 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
     const float gmax = exp2_f(b->p.lv_max_db * 0.16609640474436813f); /* 10^(dB/20) = 2^(dB * log2(10)/20) */
     const float lt2 = b->p.lv_target_db * 0.33219280948873626f;       /* log2(target power) = dB * log2(10)/10 */
     const float chInv = 1.0f / (float)b->ch;
+    const int dryOn = b->p.dry_hp_hz > 0.0f;
     for (unsigned n = 0; n < frames; n++)
     {
         b->amt_cur += (b->p.amount - b->amt_cur) * b->amt_coef;
@@ -209,7 +213,9 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
         for (int k = 0; k < b->ch; k++)
         {
             chan_t *c = &b->c[k];
-            const float x = xs[k];
+            /* the harmonics come from the unfiltered input (xs, ss); only the dry copy that is added back is high-passed */
+            const float xdry = biquad(&b->c_dry_hp, &c->dry_hp, xs[k]);
+            const float x = dryOn ? xdry : xs[k];
             const float s = ss[k] * g;
             float o = blend * b->sat_k * tanh_f(s * third);
             if (s <= 0.0f)

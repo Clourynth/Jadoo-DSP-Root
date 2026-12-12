@@ -51,7 +51,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 12
+    const val EXPECTED_VERSION = 13
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -219,6 +219,7 @@ object NativeEngine {
      * EXPERIMENTAL Psychoacoustic Bass (not part of the original JadOO DSP): an NLD bass enhancer
      * after "bankstown" (MIT). Eight floats: enabled, floor, ceil, final high-pass, amount,
      * 2nd-harmonic drive, 3rd-harmonic drive, blend, then a soft limiter ceiling on the output (linear, 0 = off),
+     * then the high-pass on the original (dry) signal in Hz (0 = off),
      * then the bass leveler: target level in dBFS at the effect and largest boost in dB (0 = off).
      */
     @Synchronized
@@ -229,11 +230,12 @@ object NativeEngine {
         levelMaxDb: Float = 0f
     ): Int {
         val q = p.clamped()
-        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
         buf.putFloat(if (q.enabled) 1f else 0f)
         buf.putFloat(q.floorHz).putFloat(q.ceilHz).putFloat(q.finalHpHz).putFloat(q.amount)
         buf.putFloat(q.satSecond).putFloat(q.satThird).putFloat(q.blend)
         buf.putFloat(ceiling.coerceIn(0f, 10f))
+        buf.putFloat(q.dryCutoffHz)
         buf.putFloat(levelTargetDb.coerceIn(-90f, 0f)).putFloat(levelMaxDb.coerceIn(0f, 24f))
         return writeParam(PARAM_PSY_BASS, buf.array())
     }
@@ -246,7 +248,7 @@ object NativeEngine {
     /** One MBC band: index, then the ten MbcBand fields in DynamicsProcessing order. */
     @Synchronized
     fun setMbcBand(index: Int, b: MbcBandSpec): Int {
-        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
         buf.putFloat(index.toFloat())
         buf.putFloat(b.cutoffFrequency).putFloat(b.attackTime).putFloat(b.releaseTime)
         buf.putFloat(b.ratio).putFloat(b.threshold).putFloat(b.kneeWidth)
