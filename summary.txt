@@ -1,0 +1,74 @@
+commit: d3b93b0b621cad44135f097bcf72554f83f58288
+result: success
+run:    https://github.com/Clourynth/Jadoo-DSP-Root/actions/runs/48965743564
+
+== errors ==
+15:w: ⚠️ Deprecated Gradle Version
+16-The used Gradle version (Gradle 8.11.1) is deprecated and will not be supported in future Kotlin Gradle Plugin releases.
+17-The minimum supported Gradle version will become Gradle 8.14.4 in Kotlin 2.5.0.
+18-
+19-This warning can be suppressed in 'gradle.properties':
+20-    kotlin.suppressGradlePluginWarnings=DeprecatedGradleVersionWarning
+21-Solution: Please update the Gradle version to at least Gradle 8.14.4.
+
+== last 60 lines ==
+> Task :app:mergeGithubDebugNativeDebugMetadata NO-SOURCE
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:generateGithubDebugResValues
+> Task :app:checkGithubDebugAarMetadata
+> Task :app:mapGithubDebugSourceSetPaths
+> Task :app:generateGithubDebugResources
+> Task :app:packageGithubDebugResources
+> Task :app:mergeGithubDebugResources
+> Task :app:createGithubDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksGithubDebug
+> Task :app:parseGithubDebugLocalResources
+> Task :app:processGithubDebugMainManifest
+> Task :app:processGithubDebugManifest
+> Task :app:javaPreCompileGithubDebug
+> Task :app:mergeGithubDebugShaders
+> Task :app:compileGithubDebugShaders NO-SOURCE
+> Task :app:generateGithubDebugAssets UP-TO-DATE
+> Task :app:mergeGithubDebugAssets
+> Task :app:processGithubDebugManifestForPackage
+> Task :app:compressGithubDebugAssets
+> Task :app:processGithubDebugResources
+> Task :app:checkGithubDebugDuplicateClasses
+> Task :app:desugarGithubDebugFileDependencies
+> Task :app:compileGithubDebugKotlin
+> Task :app:mergeExtDexGithubDebug
+
+> Task :app:compileGithubDebugKotlin
+w: file:///home/runner/work/Jadoo-DSP-Root/Jadoo-DSP-Root/app/src/main/java/com/jadoo/amp/ui/LiveChainScreen.kt:413:24 Unnecessary safe call on a non-null receiver of type 'AudioChainProbe.ChainSnapshot'.
+
+> Task :app:compileGithubDebugJavaWithJavac NO-SOURCE
+> Task :app:dexBuilderGithubDebug
+> Task :app:mergeGithubDebugGlobalSynthetics
+> Task :app:processGithubDebugJavaRes
+> Task :app:mergeLibDexGithubDebug
+> Task :app:mergeGithubDebugJniLibFolders
+> Task :app:mergeProjectDexGithubDebug
+> Task :app:mergeGithubDebugNativeLibs
+> Task :app:mergeGithubDebugJavaResource
+> Task :app:validateSigningGithubDebug
+> Task :app:writeGithubDebugAppMetadata
+
+> Task :app:stripGithubDebugDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so, libdatastore_shared_counter.so. Run with --info option to learn more.
+
+> Task :app:writeGithubDebugSigningConfigVersions
+> Task :app:packageGithubDebug
+> Task :app:createGithubDebugApkListingFileRedirect
+> Task :app:assembleGithubDebug
+> Task :app:assembleDebug
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/build-1797072947791.json
+[Incubating] Problems report is available at: file:///home/runner/work/Jadoo-DSP-Root/Jadoo-DSP-Root/build/reports/problems/problems-report.html
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/8.11.1/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+
+BUILD SUCCESSFUL in 2m 37s
+35 actionable tasks: 35 executed
