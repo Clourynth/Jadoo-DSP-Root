@@ -3179,7 +3179,6 @@ class JadooDspService : Service() {
         psySignalPeak = Math.pow(10.0, -volumeHeadroom / 20.0).toFloat()
         psyHeadroomDb = volumeHeadroom
         psyCeiling = Math.pow(10.0, -effectiveGainDb / 20.0).toFloat()
-        psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak.toDouble()).coerceAtLeast(0.0).toFloat()
         _gainBudgetDb.value = budget
         _autoTrimDb.value = trim
         return trim to headroom
@@ -3236,9 +3235,6 @@ class JadooDspService : Service() {
     private var libFrameSent: Float? = null
     private var libPsySent: List<Any>? = null
 
-    /** Linear room (0..1 of full scale) the harmonics may fill, from the last staging pass. */
-    @Volatile private var psyHarmonicRoom = 0f
-
     /** Largest |signal| that reaches the effect (linear, 1 = full scale): the system volume's digital attenuation. */
     @Volatile private var psySignalPeak = 1f
 
@@ -3250,6 +3246,20 @@ class JadooDspService : Service() {
 
     /** pi / (0.5 + e): the gain of the NLD stages (see nldbass.c). */
     private val PSY_SAT_K = 0.98f
+
+    /**
+     * Share (0..1) of the power of typical music (the level-match weights over the EQ bands) that a
+     * 2nd order Butterworth high-pass at [cutoffHz] removes; 0 when the cutoff is off.
+     */
+    private fun dryPowerRemoved(cutoffHz: Float): Double {
+        if (cutoffHz < 10f) return 0.0
+        var removed = 0.0
+        for (i in 0 until EqBands.count) {
+            val r = Math.pow((EqBands.frequencies[i] / cutoffHz).toDouble(), 4.0)
+            removed += DspEngine.LEVEL_MATCH_WEIGHTS[i] * (1.0 - r / (1.0 + r))
+        }
+        return removed.coerceIn(0.0, 0.95)
+    }
 
     /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
     private fun sendPsychoBass() {
@@ -3263,7 +3273,12 @@ class JadooDspService : Service() {
         fun perUnit(pk: Double) = PSY_SAT_K * (s.blend * kotlin.math.tanh(s.satThird * pk) +
             (1f - s.blend) * kotlin.math.tanh(s.satSecond * pk))
         // Safety margin: only the room of the generated harmonics shrinks; the original signal is not touched.
-        val room = psyHarmonicRoom * Math.pow(10.0, -s.headroomMarginDb / 20.0)
+        // Room for the harmonics: full scale after the staging gain (psyCeiling) minus the largest the original
+        // signal can still be. With a cutoff on the original bass, a typical music spectrum loses part of its
+        // power, so its peak shrinks by the square root of what is left (an estimate, not a guarantee: a
+        // loud tone above the cutoff is not reduced, and the soft limiter is what covers that).
+        val dryPeak = peak * Math.sqrt(1.0 - dryPowerRemoved(s.dryCutoffHz))
+        val room = Math.max(0.0, psyCeiling - dryPeak) * Math.pow(10.0, -s.headroomMarginDb / 20.0)
         val p = if (s.headroomLimit) {
             // Worst case harmonic peak per unit of Amount: the signal at its largest (psySignalPeak) through
             // the two saturation stages. The tanh makes it small for a small signal, so at low volume the
