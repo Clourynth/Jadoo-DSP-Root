@@ -3177,6 +3177,7 @@ class JadooDspService : Service() {
         val stagedGainDb = if (bluetoothPlan) 0f else dspEngine.levelMatchGainDb(left, right, stageBoost)
         val effectiveGainDb = (stagedGainDb + trim).coerceAtLeast(0f)
         psySignalPeak = Math.pow(10.0, -volumeHeadroom / 20.0).toFloat()
+        psyHeadroomDb = volumeHeadroom
         psyCeiling = Math.pow(10.0, -effectiveGainDb / 20.0).toFloat()
         psyHarmonicRoom = (Math.pow(10.0, -effectiveGainDb / 20.0) - psySignalPeak.toDouble()).coerceAtLeast(0.0).toFloat()
         _gainBudgetDb.value = budget
@@ -3233,7 +3234,7 @@ class JadooDspService : Service() {
     private var libPostSent: FloatArray? = null
     private var libPostSentValid = false
     private var libFrameSent: Float? = null
-    private var libPsySent: Pair<com.jadoo.amp.settings.PsychoBassSettings, Float>? = null
+    private var libPsySent: List<Any>? = null
 
     /** Linear room (0..1 of full scale) the harmonics may fill, from the last staging pass. */
     @Volatile private var psyHarmonicRoom = 0f
@@ -3243,6 +3244,9 @@ class JadooDspService : Service() {
 
     /** Linear level at the effect that the staged chain turns into full scale (10^(-staging gain / 20)). */
     @Volatile private var psyCeiling = 1f
+
+    /** Digital attenuation the system volume applies before the effect, dB (0 at full volume). */
+    @Volatile private var psyHeadroomDb = 0f
 
     /** pi / (0.5 + e): the gain of the NLD stages (see nldbass.c). */
     private val PSY_SAT_K = 0.98f
@@ -3255,24 +3259,46 @@ class JadooDspService : Service() {
         // Hardware headroom limit: no more harmonics than the volume leaves room for, so at full
         // volume the effect adds nothing and below it uses the room that is there. It depends on
         // the volume only, never on the signal, so it cannot pump.
+        val peak = psySignalPeak.toDouble()
+        fun perUnit(pk: Double) = PSY_SAT_K * (s.blend * kotlin.math.tanh(s.satThird * pk) +
+            (1f - s.blend) * kotlin.math.tanh(s.satSecond * pk))
+        // Safety margin: only the room of the generated harmonics shrinks; the original signal is not touched.
+        val room = psyHarmonicRoom * Math.pow(10.0, -s.headroomMarginDb / 20.0)
         val p = if (s.headroomLimit) {
             // Worst case harmonic peak per unit of Amount: the signal at its largest (psySignalPeak) through
             // the two saturation stages. The tanh makes it small for a small signal, so at low volume the
             // Amount may be large, while at full volume (no room) it is zero.
-            val peak = psySignalPeak.toDouble()
-            val perUnit = PSY_SAT_K * (s.blend * kotlin.math.tanh(s.satThird * peak) +
-                (1f - s.blend) * kotlin.math.tanh(s.satSecond * peak))
-            // Safety margin: only the room of the generated harmonics shrinks; the original signal is not touched.
-            val room = psyHarmonicRoom * Math.pow(10.0, -s.headroomMarginDb / 20.0)
-            val allowed = if (perUnit > 1e-6) room / perUnit else s.amount.toDouble()
+            val pu = perUnit(peak)
+            val allowed = if (pu > 1e-6) room / pu else s.amount.toDouble()
             s.copy(amount = minOf(s.amount.toDouble(), allowed).toFloat().coerceAtLeast(0f))
         } else s
+        // Bass leveler: its largest boost is whatever the same worst-case bound still allows with the
+        // Amount in use, so the hardware headroom limit stays the master. The target moves with the
+        // volume because the effect sees the signal after the system volume.
+        var levelMax = 0f
+        if (s.levelerEnabled) {
+            val userMax = s.levelMaxDb.toDouble()
+            levelMax = if (!s.headroomLimit) userMax.toFloat() else {
+                val pu0 = p.amount * perUnit(peak)
+                if (pu0 >= room) 0f else {
+                    var lo = 0.0
+                    var hi = userMax
+                    repeat(24) {
+                        val mid = (lo + hi) / 2
+                        if (p.amount * perUnit(peak * Math.pow(10.0, mid / 20.0)) <= room) lo = mid else hi = mid
+                    }
+                    lo.toFloat()
+                }
+            }
+        }
+        val levelTarget = (Math.round((s.levelTargetDb - psyHeadroomDb) * 2f) / 2f).coerceIn(-90f, 0f)
+        val levelMaxQ = Math.round(levelMax * 10f) / 10f
         // Soft limiter on the final sum at the point where the staged chain would reach full scale;
         // quantised so a slowly drifting value does not resend on every poll.
         val ceiling = if (s.headroomLimit) (Math.round(psyCeiling * 100f) / 100f).coerceAtLeast(0.05f) else 0f
-        val wire = p to ceiling
+        val wire = listOf<Any>(p, ceiling, levelTarget, levelMaxQ)
         if (libPsySent == wire) return
-        if (NativeEngine.setPsychoBass(p, ceiling) == 0) libPsySent = wire
+        if (NativeEngine.setPsychoBass(p, ceiling, levelTarget, levelMaxQ) == 0) libPsySent = wire
     }
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =

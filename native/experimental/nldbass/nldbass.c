@@ -4,7 +4,7 @@
  * channel (as the original has for L and R) for up to NLDBASS_MAX_CH channels; filter
  * coefficients are updated in place and the filter state is kept (the original rebuilds
  * the filters and resets their state); tanh is built from expf; input is clamped to +-10 and
- * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing; an optional soft limiter on the final sum was added. Biquads are the RBJ cookbook
+ * non-finite samples become 0 as in the original; the amount follows its target with about 50 ms smoothing; an optional soft limiter on the final sum and a slow boost-only bass leveler were added. Biquads are the RBJ cookbook
  * Butterworth (Q = 1/sqrt 2) in direct form 2 transposed, like the "biquad" crate.
  */
 #include "nldbass.h"
@@ -24,6 +24,8 @@ typedef struct
     float z1, z2;
 } state_t;
 
+#define LV_STEP 32u
+
 typedef struct
 {
     state_t hp_floor, lp_ceil, final_hp, clamp_lp;
@@ -38,6 +40,13 @@ struct nldbass
     float sat_k; /* PI / (0.5 + e) */
     float amt_cur, amt_coef; /* amount is smoothed (about 50 ms) so a step does not click; deviation from bankstown */
     int amt_init;
+    /* Bass leveler (deviation from bankstown): a slow, shared envelope of the source band drives a
+     * boost-only gain applied to the band before the saturation. Control rate: every LV_STEP frames. */
+    float lv_pow;            /* smoothed power of the source band (mean over the channels) */
+    double lv_gain, lv_step; /* gain now and its per-sample step to the next control point (double: the steps are below float resolution) */
+    float lv_pa, lv_pr;      /* power envelope coefficients: rising / falling */
+    float lv_ca, lv_cr;      /* gain coefficients per control step: gain falling / gain rising */
+    unsigned lv_cnt;
     chan_t c[NLDBASS_MAX_CH];
 };
 
@@ -86,7 +95,7 @@ static float tanh_f(float x)
 
 nldbass_params_t nldbass_default_params(void)
 {
-    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f };
+    nldbass_params_t p = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, -30.0f, 0.0f };
     return p;
 }
 
@@ -115,6 +124,8 @@ void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p)
     b->p.sat_third = clampf(p->sat_third, 0.0f, 15.0f);
     b->p.blend = clampf(p->blend, 0.0f, 1.0f);
     b->p.ceiling = clampf(p->ceiling, 0.0f, 10.0f);
+    b->p.lv_target_db = clampf(p->lv_target_db, -90.0f, 0.0f);
+    b->p.lv_max_db = clampf(p->lv_max_db, 0.0f, 24.0f);
     redesign(b);
 }
 
@@ -129,6 +140,11 @@ nldbass_t *nldbass_create(float sample_rate, int channels)
     b->ch = channels;
     b->sat_k = PI_F / (0.5f + 2.71828182845904523536f);
     b->amt_coef = 1.0f - expf(-1.0f / (0.05f * sample_rate));
+    b->lv_gain = 1.0f;
+    b->lv_pa = 1.0f - expf(-1.0f / (0.10f * sample_rate)); /* level follows a rise in 0.1 s ... */
+    b->lv_pr = 1.0f - expf(-1.0f / (2.00f * sample_rate)); /* ... and a fall in 2 s */
+    b->lv_ca = 1.0f - expf(-(float)LV_STEP / (0.15f * sample_rate)); /* gain comes down in 0.15 s ... */
+    b->lv_cr = 1.0f - expf(-(float)LV_STEP / (1.50f * sample_rate)); /* ... and goes up in 1.5 s */
     const nldbass_params_t d = nldbass_default_params();
     nldbass_set_params(b, &d);
     b->amt_init = 0; /* the first real set_params call snaps the amount instead of ramping from the default */
@@ -140,16 +156,24 @@ void nldbass_destroy(nldbass_t *b)
     free(b);
 }
 
+static float exp2_f(float x) { return exp2f(x); }
+
 void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
 {
     if (!b)
         return;
     const float third = b->p.sat_third, second = b->p.sat_second, blend = b->p.blend;
     const float ceil_hz_c = b->p.ceiling, knee = 0.9f * b->p.ceiling;
+    const int lvOn = b->p.lv_max_db > 0.0f;
+    const float gmax = exp2_f(b->p.lv_max_db * 0.16609640474436813f); /* 10^(dB/20) = 2^(dB * log2(10)/20) */
+    const float lt2 = b->p.lv_target_db * 0.33219280948873626f;       /* log2(target power) = dB * log2(10)/10 */
+    const float chInv = 1.0f / (float)b->ch;
     for (unsigned n = 0; n < frames; n++)
     {
         b->amt_cur += (b->p.amount - b->amt_cur) * b->amt_coef;
         const float amt = b->amt_cur;
+        float xs[NLDBASS_MAX_CH], ss[NLDBASS_MAX_CH];
+        float pw = 0.0f;
         for (int k = 0; k < b->ch; k++)
         {
             chan_t *c = &b->c[k];
@@ -157,7 +181,36 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
             if (!(x - x == 0.0f))
                 x = 0.0f;
             x = clampf(x, -10.0f, 10.0f);
-            float s = biquad(&b->c_lp_ceil, &c->lp_ceil, biquad(&b->c_hp_floor, &c->hp_floor, x));
+            xs[k] = x;
+            ss[k] = biquad(&b->c_lp_ceil, &c->lp_ceil, biquad(&b->c_hp_floor, &c->hp_floor, x));
+            pw += ss[k] * ss[k];
+        }
+        float g = 1.0f;
+        if (lvOn)
+        {
+            pw *= chInv;
+            b->lv_pow += (pw - b->lv_pow) * (pw > b->lv_pow ? b->lv_pa : b->lv_pr);
+            if (b->lv_cnt == 0)
+            {
+                /* control point: boost-only goal from the slow envelope, silence is left alone */
+                float goal = 1.0f;
+                if (b->lv_pow > 1e-7f)
+                    goal = clampf(exp2_f(0.5f * (lt2 - log2f(b->lv_pow))), 1.0f, gmax);
+                double next = b->lv_gain + ((double)goal - b->lv_gain) * (goal < b->lv_gain ? b->lv_ca : b->lv_cr);
+                if (goal <= 1.0f && next < 1.0001)
+                    next = 1.0; /* settle on exactly 1 once it is closer than 0.001 dB */
+                b->lv_step = (next - b->lv_gain) * (1.0 / (double)LV_STEP);
+                b->lv_cnt = LV_STEP;
+            }
+            b->lv_cnt--;
+            b->lv_gain += b->lv_step;
+            g = clampf((float)b->lv_gain, 1.0f, gmax);
+        }
+        for (int k = 0; k < b->ch; k++)
+        {
+            chan_t *c = &b->c[k];
+            const float x = xs[k];
+            const float s = ss[k] * g;
             float o = blend * b->sat_k * tanh_f(s * third);
             if (s <= 0.0f)
                 o += (1.0f - blend) * b->sat_k * tanh_f(s * second);

@@ -65,6 +65,18 @@ fun PsychoBassSection() {
                 PsyKnob(stringResource(R.string.dash_psy_margin, db(p.headroomMarginDb)), stringResource(R.string.dash_psy_margin_desc),
                     p.headroomMarginDb, 0f..12f) { v -> upd { it.copy(headroomMarginDb = v) } }
             }
+            SettingToggleRow(
+                title = stringResource(R.string.dash_psy_leveler),
+                subtitle = stringResource(if (p.levelerEnabled) R.string.dash_psy_leveler_on else R.string.dash_psy_leveler_off),
+                checked = p.levelerEnabled,
+                onCheckedChange = { on -> upd { it.copy(levelerEnabled = on) } }
+            )
+            if (p.levelerEnabled) {
+                PsyKnob(stringResource(R.string.dash_psy_level_target, db(p.levelTargetDb)), stringResource(R.string.dash_psy_level_target_desc),
+                    p.levelTargetDb, -60f..-10f) { v -> upd { it.copy(levelTargetDb = v) } }
+                PsyKnob(stringResource(R.string.dash_psy_level_max, db(p.levelMaxDb)), stringResource(R.string.dash_psy_level_max_desc),
+                    p.levelMaxDb, 0f..18f) { v -> upd { it.copy(levelMaxDb = v) } }
+            }
             PsyKnob(stringResource(R.string.dash_psy_floor, p.floorHz.roundToInt()), stringResource(R.string.dash_psy_floor_desc),
                 p.floorHz, 10f..250f) { v -> upd { it.copy(floorHz = v.roundToInt().toFloat()) } }
             PsyKnob(stringResource(R.string.dash_psy_ceil, p.ceilHz.roundToInt()), stringResource(R.string.dash_psy_ceil_desc),

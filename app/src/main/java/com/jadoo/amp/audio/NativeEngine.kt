@@ -51,7 +51,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 11
+    const val EXPECTED_VERSION = 12
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -218,16 +218,23 @@ object NativeEngine {
     /**
      * EXPERIMENTAL Psychoacoustic Bass (not part of the original JadOO DSP): an NLD bass enhancer
      * after "bankstown" (MIT). Eight floats: enabled, floor, ceil, final high-pass, amount,
-     * 2nd-harmonic drive, 3rd-harmonic drive, blend, then a soft limiter ceiling on the output (linear, 0 = off).
+     * 2nd-harmonic drive, 3rd-harmonic drive, blend, then a soft limiter ceiling on the output (linear, 0 = off),
+     * then the bass leveler: target level in dBFS at the effect and largest boost in dB (0 = off).
      */
     @Synchronized
-    fun setPsychoBass(p: com.jadoo.amp.settings.PsychoBassSettings, ceiling: Float = 0f): Int {
+    fun setPsychoBass(
+        p: com.jadoo.amp.settings.PsychoBassSettings,
+        ceiling: Float = 0f,
+        levelTargetDb: Float = -30f,
+        levelMaxDb: Float = 0f
+    ): Int {
         val q = p.clamped()
-        val buf = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
         buf.putFloat(if (q.enabled) 1f else 0f)
         buf.putFloat(q.floorHz).putFloat(q.ceilHz).putFloat(q.finalHpHz).putFloat(q.amount)
         buf.putFloat(q.satSecond).putFloat(q.satThird).putFloat(q.blend)
         buf.putFloat(ceiling.coerceIn(0f, 10f))
+        buf.putFloat(levelTargetDb.coerceIn(-90f, 0f)).putFloat(levelMaxDb.coerceIn(0f, 24f))
         return writeParam(PARAM_PSY_BASS, buf.array())
     }
 

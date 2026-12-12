@@ -33,6 +33,11 @@ data class PsychoBassSettings(
     val headroomLimit: Boolean = true,
     /** Safety margin below the worst-case bound, in dB; shrinks only the generated harmonics. */
     val headroomMarginDb: Float = 3f,
+    /** Bass leveler: slowly lifts weak bass up to a target, never above what the headroom limit allows. */
+    val levelerEnabled: Boolean = false,
+    /** Target bass level at full system volume, dBFS (the app shifts it with the volume). */
+    val levelTargetDb: Float = -30f,
+    val levelMaxDb: Float = 9f,
 ) {
     fun clamped() = copy(
         floorHz = floorHz.coerceIn(10f, 250f),
@@ -43,6 +48,8 @@ data class PsychoBassSettings(
         satThird = satThird.coerceIn(0f, 15f),
         blend = blend.coerceIn(0f, 1f),
         headroomMarginDb = headroomMarginDb.coerceIn(0f, 12f),
+        levelTargetDb = levelTargetDb.coerceIn(-60f, -10f),
+        levelMaxDb = levelMaxDb.coerceIn(0f, 18f),
     )
 }
 
@@ -57,6 +64,9 @@ object PsychoBass {
     private val BL = floatPreferencesKey("nld_blend")
     private val HL = booleanPreferencesKey("headroom_limit")
     private val HM = floatPreferencesKey("headroom_margin_db")
+    private val LE = booleanPreferencesKey("leveler_enabled")
+    private val LT = floatPreferencesKey("leveler_target_db")
+    private val LM = floatPreferencesKey("leveler_max_db")
 
     private val _settings = MutableStateFlow(PsychoBassSettings())
     val settings: StateFlow<PsychoBassSettings> = _settings.asStateFlow()
@@ -83,6 +93,9 @@ object PsychoBass {
             blend = p[BL] ?: d.blend,
             headroomLimit = p[HL] ?: d.headroomLimit,
             headroomMarginDb = p[HM] ?: d.headroomMarginDb,
+            levelerEnabled = p[LE] ?: d.levelerEnabled,
+            levelTargetDb = p[LT] ?: d.levelTargetDb,
+            levelMaxDb = p[LM] ?: d.levelMaxDb,
         ).clamped()
         loaded = true
     }
@@ -95,7 +108,7 @@ object PsychoBass {
         scope.launch {
             app.psyDataStore.edit {
                 it[ON] = n.enabled; it[FLOOR] = n.floorHz; it[CEIL] = n.ceilHz; it[FHP] = n.finalHpHz
-                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit; it[HM] = n.headroomMarginDb
+                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit; it[HM] = n.headroomMarginDb; it[LE] = n.levelerEnabled; it[LT] = n.levelTargetDb; it[LM] = n.levelMaxDb
             }
         }
     }
