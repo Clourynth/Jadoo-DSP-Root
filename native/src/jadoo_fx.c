@@ -65,6 +65,8 @@
 #include "../experimental/nldbass/nldbass.h"
 
 #define JADOO_ENGINE_VERSION 13
+
+static atomic_int g_live; /* diagnostic build: live instances in this process */
 #define JADOO_GAIN_MIN_DB (-12.0f)
 #define JADOO_GAIN_MAX_DB (12.0f)
 #define JADOO_CHUNK_SAMPLES 16384 /* samples (frames * channels) converted at a time */
@@ -249,6 +251,7 @@ typedef struct
     int mbOn;
     int postEqOn;
     float outGain;
+    int diagLogged; /* diagnostic build: first process call after ENABLE was logged */
     int lastMode;  /* bypass mode of the previous process call: 0 chain, 1 bypass, 2 psychoacoustic bass only */
 
     uint32_t processCalls;
@@ -1170,6 +1173,15 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
         return -EINVAL;
 
     const size_t frames = in->frameCount < out->frameCount ? in->frameCount : out->frameCount;
+    if (!e->diagLogged)
+    {
+        e->diagLogged = 1;
+        LOGI("process: e=%p %u Hz %u ch fmt %u acc %d frames %u psyOn %d psy %d bypass %d enabled %d",
+             (void *)e, e->sampleRate, e->channelCount, (unsigned)e->format, (int)e->accessMode,
+             (unsigned)frames, atomic_load_explicit(&e->psyOn, memory_order_relaxed),
+             e->psy != NULL, atomic_load_explicit(&e->bypass, memory_order_relaxed),
+             atomic_load_explicit(&e->enabled, memory_order_relaxed));
+    }
     const int acc = e->accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE;
     const size_t frameBytes = (e->format == AUDIO_FORMAT_PCM_16_BIT) ? 2u * e->channelCount
                               : (e->format == AUDIO_FORMAT_PCM_24_BIT_PACKED) ? 3u * e->channelCount
@@ -1461,6 +1473,7 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         for (int i = 0; i < JADOO_PSY_FIELDS; i++)
             atomic_store_explicit(&e->psyReq[i], float_to_bits(v[1 + i]), memory_order_relaxed);
         atomic_store_explicit(&e->psyOn, v[0] != 0.0f, memory_order_relaxed);
+        LOGI("psy params: e=%p on %.0f amount %.3f ceiling %.3f dry %.0f", (void *)e, v[0], v[4], v[8], v[9]);
         return 0;
     }
     case JADOO_PARAM_BYPASS:
@@ -1471,6 +1484,7 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         memcpy(&b, val, sizeof b);
         if (b < 0 || b > 2)
             return -EINVAL;
+        LOGI("bypass mode: e=%p %d", (void *)e, (int)b);
         atomic_store_explicit(&e->bypass, b, memory_order_relaxed);
         return 0;
     }
@@ -1582,11 +1596,14 @@ static int32_t fx_command(effect_handle_t self, uint32_t cmdCode, uint32_t cmdSi
         return 0;
 
     case EFFECT_CMD_ENABLE:
+        LOGI("enable: e=%p", (void *)e);
+        e->diagLogged = 0;
         atomic_store_explicit(&e->enabled, 1, memory_order_relaxed);
         reply_status(replySize, pReplyData, 0);
         return 0;
 
     case EFFECT_CMD_DISABLE:
+        LOGI("disable: e=%p", (void *)e);
         atomic_store_explicit(&e->enabled, 0, memory_order_relaxed);
         reply_status(replySize, pReplyData, 0);
         return 0;
@@ -1670,7 +1687,8 @@ static int32_t lib_create(const effect_uuid_t *uuid, int32_t sessionId, int32_t 
     atomic_store_explicit(&e->frameMsBits, float_to_bits(JADOO_FRAME_MS), memory_order_relaxed);
     reset_params(e);
     *pEffect = (effect_handle_t)e;
-    LOGI("create: session %d, io %d", (int)sessionId, (int)ioId);
+    LOGI("create: e=%p session %d, io %d, live now %d", (void *)e, (int)sessionId, (int)ioId,
+         atomic_fetch_add(&g_live, 1) + 1);
     return 0;
 }
 
@@ -1678,7 +1696,7 @@ static int32_t lib_release(effect_handle_t handle)
 {
     if (handle == NULL)
         return -EINVAL;
-    LOGI("release");
+    LOGI("release: e=%p, live now %d", handle, atomic_fetch_sub(&g_live, 1) - 1);
     psy_free((jadoo_t *)handle);
     stft_free((jadoo_t *)handle);
     free(handle);
