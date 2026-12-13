@@ -29,6 +29,9 @@ typedef struct
                            The harmonics are still made from the unfiltered input. Not in bankstown. */
     float lv_target_db; /* -90..0, default -30: bass level (RMS, dBFS, as seen by the effect) the leveler aims for */
     float lv_max_db;    /* 0..24, default 0 = leveler off: largest boost it may apply; it only boosts, never cuts */
+    float dyn_on;       /* 0 = off (default). Nonzero (needs ceiling > 0): the amount is limited by the MEASURED peaks of the signal
+                           instead of being trusted as set: harmonics may only fill what is left under the ceiling. Not in bankstown. */
+    float dyn_margin_db;/* 0..12, default 3: how far below the ceiling the sum of dry peak and harmonics is kept in dynamic mode */
 } nldbass_params_t;
 
 typedef struct nldbass nldbass_t;

@@ -40,7 +40,7 @@
  *                             threshold dB, knee dB, noise gate dB, expander ratio, pre dB, post dB  set
  *   0x0042  PostEQ            9 floats: enabled, then 4 x (cutoff Hz, gain dB)  set
  *   0x0050  frame duration    float ms (2..100, default 42): block = smallest pow2 >= ms  set/get
- *   0x0060  psychoacoustic bass  12 floats: enabled, floor Hz, ceil Hz, final high-pass Hz, amount,
+ *   0x0060  psychoacoustic bass  14 floats: enabled, floor Hz, ceil Hz, final high-pass Hz, amount,
  *                             2nd-harmonic drive, 3rd-harmonic drive, blend, limiter ceiling (0 = off), dry high-pass Hz (0 = off),
  *                             leveler target dB, leveler max boost dB (0 = off)  set
  *                             (experimental: NLD bass enhancer after "bankstown", see
@@ -64,7 +64,7 @@
 #include "essential.h"
 #include "../experimental/nldbass/nldbass.h"
 
-#define JADOO_ENGINE_VERSION 13
+#define JADOO_ENGINE_VERSION 14
 
 static atomic_int g_live; /* diagnostic build: live instances in this process */
 #define JADOO_GAIN_MIN_DB (-12.0f)
@@ -116,7 +116,7 @@ enum
     JADOO_PARAM_MBC_BAND = 0x0041,
     JADOO_PARAM_POST_EQ = 0x0042,
     JADOO_PARAM_FRAME_MS = 0x0050, /* preferred frame duration, ms (float) */
-    JADOO_PARAM_PSY_BASS = 0x0060, /* psychoacoustic bass table (11 floats) */
+    JADOO_PARAM_PSY_BASS = 0x0060, /* psychoacoustic bass table (13 floats) */
     JADOO_PARAM_VERSION = 0x0100,
     JADOO_PARAM_SAMPLE_RATE = 0x0101,
     JADOO_PARAM_CHANNELS = 0x0102,
@@ -190,7 +190,7 @@ typedef struct
 } stft_ch_t;
 
 /* --------------------------------------------------------------- state --- */
-#define JADOO_PSY_FIELDS 11
+#define JADOO_PSY_FIELDS 13
 
 typedef struct
 {
@@ -208,7 +208,7 @@ typedef struct
     atomic_int bypass;
     atomic_uint frameMsBits; /* requested frame duration, ms, float bits */
     atomic_int psyOn;                     /* psychoacoustic bass requested */
-    atomic_uint psyReq[JADOO_PSY_FIELDS]; /* floor, ceil, final hp, amount, 2nd drive, 3rd drive, blend, limiter ceiling, dry high-pass Hz, leveler target dB, leveler max boost dB (float bits) */
+    atomic_uint psyReq[JADOO_PSY_FIELDS]; /* floor, ceil, final hp, amount, 2nd drive, 3rd drive, blend, limiter ceiling, dry high-pass Hz, leveler target dB, leveler max boost dB, dynamic headroom on, dynamic margin dB (float bits) */
     uint32_t curBlock;       /* block size currently configured for */
 
     int configured;
@@ -556,6 +556,8 @@ static void psy_fill_params(const jadoo_t *e, nldbass_params_t *p)
     p->dry_hp_hz = v[8];
     p->lv_target_db = v[9];
     p->lv_max_db = v[10];
+    p->dyn_on = v[11];
+    p->dyn_margin_db = v[12];
 }
 
 /* Brings the psychoacoustic bass in line with the request (up to NLDBASS_MAX_CH channels). */
@@ -1012,7 +1014,7 @@ static void reset_params(jadoo_t *e)
     }
     atomic_store_explicit(&e->psyOn, 0, memory_order_relaxed);
     {
-        const float d[JADOO_PSY_FIELDS] = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f };
+        const float d[JADOO_PSY_FIELDS] = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f };
         for (int i = 0; i < JADOO_PSY_FIELDS; i++)
             atomic_store_explicit(&e->psyReq[i], float_to_bits(d[i]), memory_order_relaxed);
     }

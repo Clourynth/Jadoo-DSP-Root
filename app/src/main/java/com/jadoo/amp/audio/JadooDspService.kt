@@ -3279,7 +3279,10 @@ class JadooDspService : Service() {
         // loud tone above the cutoff is not reduced, and the soft limiter is what covers that).
         val dryPeak = peak * Math.sqrt(1.0 - dryPowerRemoved(s.dryCutoffHz))
         val room = Math.max(0.0, psyCeiling - dryPeak) * Math.pow(10.0, -s.headroomMarginDb / 20.0)
-        val p = if (s.headroomLimit) {
+        // Dynamic headroom: the engine measures the real peaks and keeps dry peak plus harmonics under the ceiling
+        // by itself, so the worst-case bound for the volume below is not used (the ceiling still is).
+        val dyn = s.headroomLimit && s.dynamicHeadroom
+        val p = if (s.headroomLimit && !dyn) {
             // Worst case harmonic peak per unit of Amount: the signal at its largest (psySignalPeak) through
             // the two saturation stages. The tanh makes it small for a small signal, so at low volume the
             // Amount may be large, while at full volume (no room) it is zero.
@@ -3294,7 +3297,7 @@ class JadooDspService : Service() {
         var levelMax = 0f
         if (s.levelerEnabled) {
             val userMax = s.levelMaxDb.toDouble()
-            levelMax = if (!s.headroomLimit) userMax.toFloat() else {
+            levelMax = if (!s.headroomLimit || dyn) userMax.toFloat() else {
                 val pu0 = p.amount * perUnit(peak)
                 if (pu0 >= room) 0f else {
                     var lo = 0.0
@@ -3312,9 +3315,9 @@ class JadooDspService : Service() {
         // Soft limiter on the final sum at the point where the staged chain would reach full scale;
         // quantised so a slowly drifting value does not resend on every poll.
         val ceiling = if (s.headroomLimit) (Math.round(psyCeiling * 100f) / 100f).coerceAtLeast(0.05f) else 0f
-        val wire = listOf<Any>(p, ceiling, levelTarget, levelMaxQ)
+        val wire = listOf<Any>(p, ceiling, levelTarget, levelMaxQ, dyn, s.headroomMarginDb)
         if (libPsySent == wire) return
-        if (NativeEngine.setPsychoBass(p, ceiling, levelTarget, levelMaxQ) == 0) libPsySent = wire
+        if (NativeEngine.setPsychoBass(p, ceiling, levelTarget, levelMaxQ, dyn, s.headroomMarginDb) == 0) libPsySent = wire
     }
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =

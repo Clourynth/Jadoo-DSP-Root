@@ -64,6 +64,12 @@ fun PsychoBassSection() {
             if (p.headroomLimit) {
                 PsyKnob(stringResource(R.string.dash_psy_margin, db(p.headroomMarginDb)), stringResource(R.string.dash_psy_margin_desc),
                     p.headroomMarginDb, 0f..12f) { v -> upd { it.copy(headroomMarginDb = v) } }
+                SettingToggleRow(
+                    title = stringResource(R.string.dash_psy_dynamic),
+                    subtitle = stringResource(if (p.dynamicHeadroom) R.string.dash_psy_dynamic_on else R.string.dash_psy_dynamic_off),
+                    checked = p.dynamicHeadroom,
+                    onCheckedChange = { on -> upd { it.copy(dynamicHeadroom = on) } }
+                )
             }
             SettingToggleRow(
                 title = stringResource(R.string.dash_psy_leveler),

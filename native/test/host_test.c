@@ -698,7 +698,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 13, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 14, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -836,6 +836,53 @@ static void test_nldbass_dry_cutoff(void)
     free(in); free(o0); free(o1); free(h0); free(h1);
 }
 
+/* Dynamic headroom: harmonics fill what the measured peaks leave under the ceiling */
+static void test_nldbass_dynamic(void)
+{
+    const float fs = 48000.0f;
+    const unsigned n = 48000 * 3;
+    float *in = malloc(n * sizeof *in), *o = malloc(n * sizeof *o);
+    nldbass_params_t p = nldbass_default_params();
+    p.amount = 6.0f; p.final_hp = 150.0f; p.ceiling = 1.0f; p.dyn_on = 1.0f; p.dyn_margin_db = 3.0f;
+    double hq = 0, hl = 0, pq = 0, pl = 0;
+    for (int loud = 0; loud < 2; loud++)
+    {
+        const float a = loud ? 0.9f : 0.1f;
+        for (unsigned i = 0; i < n; i++)
+            in[i] = a * sinf((float)(2 * PI * 100.0 * i / fs));
+        nldbass_t *b = nldbass_create(fs, 1);
+        nldbass_set_params(b, &p);
+        nldbass_process(b, in, o, n);
+        double e = 0, pk = 0;
+        for (unsigned i = n / 2; i < n; i++)
+        {
+            double h = (double)o[i] - (double)in[i];
+            e += h * h;
+            if (fabs(o[i]) > pk) pk = fabs(o[i]);
+        }
+        e = sqrt(e / (n / 2));
+        if (loud) { hl = e; pl = pk; } else { hq = e; pq = pk; }
+        nldbass_destroy(b);
+    }
+    CHECK(hq > 0.02, "quiet source: harmonics use the free headroom (rms %g)", hq);
+    CHECK(pq <= 1.0 + 1e-6, "quiet source: sum stays under the ceiling (peak %g)", pq);
+    CHECK(hl < 0.2 * hq, "loud source: harmonics are held back (rms %g vs quiet %g)", hl, hq);
+    CHECK(pl <= 1.0 + 1e-6, "loud source: sum stays under the ceiling (peak %g)", pl);
+    /* switched off: the same quiet input gives the larger static result and stays untouched by the dynamic code */
+    p.dyn_on = 0.0f;
+    for (unsigned i = 0; i < n; i++)
+        in[i] = 0.1f * sinf((float)(2 * PI * 100.0 * i / fs));
+    nldbass_t *b = nldbass_create(fs, 1);
+    nldbass_set_params(b, &p);
+    nldbass_process(b, in, o, n);
+    double e = 0;
+    for (unsigned i = n / 2; i < n; i++) { double h = (double)o[i] - (double)in[i]; e += h * h; }
+    e = sqrt(e / (n / 2));
+    CHECK(e >= hq * 0.99, "dynamic off: amount as set, not limited by the measured peaks (rms %g, dynamic %g)", e, hq);
+    nldbass_destroy(b);
+    free(in); free(o);
+}
+
 /* The bass leveler: boost only, silent input untouched, bounded, and off means bit-identical */
 static void test_nldbass_leveler(void)
 {
@@ -894,13 +941,13 @@ static void test_psy_only(void)
     effect_handle_t h = ready_float(fs);
     CHECK(set_i(h, 0x02, 3) == -EINVAL, "bypass mode 3 refused");
     CHECK(set_i(h, 0x02, 2) == 0, "bypass mode 2 accepted");
-    float on[12] = { 1, 20.0f, 200.0f, 200.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f }; /* amount 0 */
-    CHECK(set_param(h, 0x60, on, 48) == 0, "psy on with amount 0");
+    float on[14] = { 1, 20.0f, 200.0f, 200.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f }; /* amount 0 */
+    CHECK(set_param(h, 0x60, on, 56) == 0, "psy on with amount 0");
     memcpy(buf, in0, sizeof buf);
     run(h, buf, buf, frames);
     CHECK(memcmp(buf, in0, sizeof buf) == 0, "psy only, amount 0: output equals input with no delay");
     on[4] = 1.0f;
-    CHECK(set_param(h, 0x60, on, 48) == 0, "psy on with amount 1");
+    CHECK(set_param(h, 0x60, on, 56) == 0, "psy on with amount 1");
     memcpy(buf, in0, sizeof buf);
     run(h, buf, buf, frames);
     double d = 0, e0 = 0;
@@ -926,22 +973,22 @@ static void test_psy_bass(void)
 {
     const uint32_t fs = 48000;
     const size_t frames = 480, calls = 220;
-    float on[12] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f };
-    float bad[12] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f };
+    float on[14] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f };
+    float bad[14] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f };
     bad[2] = NAN;
 
     effect_handle_t h = ready_float(fs);
-    CHECK(set_param(h, 0x60, on, 48) == 0, "psy bass table accepted");
-    { float big[13] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0, 0, -30.0f, 0, 0 };
-    CHECK(set_param(h, 0x60, big, 52) == -EINVAL, "psy bass table of the wrong size refused"); }
-    CHECK(set_param(h, 0x60, bad, 48) == -EINVAL, "psy bass table with NaN refused");
+    CHECK(set_param(h, 0x60, on, 56) == 0, "psy bass table accepted");
+    { float big[15] = { 1, 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0, 0, -30.0f, 0, 0, 3.0f, 0 };
+    CHECK(set_param(h, 0x60, big, 60) == -EINVAL, "psy bass table of the wrong size refused"); }
+    CHECK(set_param(h, 0x60, bad, 56) == -EINVAL, "psy bass table with NaN refused");
     on[0] = 0;
-    CHECK(set_param(h, 0x60, on, 48) == 0, "psy bass off accepted");
+    CHECK(set_param(h, 0x60, on, 56) == 0, "psy bass off accepted");
 
     /* reference: the same signal with the feature never touched */
     static float inbuf[480 * 2], outA[480 * 2 * 220], outB[480 * 2 * 220];
     effect_handle_t a = ready_float(fs), b = ready_float(fs);
-    set_param(b, 0x60, on, 48); /* explicitly off */
+    set_param(b, 0x60, on, 56); /* explicitly off */
     unsigned seed = 7;
     for (size_t c = 0; c < calls; c++)
     {
@@ -963,7 +1010,7 @@ static void test_psy_bass(void)
     /* on: finite output and the 60 Hz fundamental is gone after the bass system's latency */
     effect_handle_t c = ready_float(fs);
     on[0] = 1;
-    CHECK(set_param(c, 0x60, on, 48) == 0, "psy bass on");
+    CHECK(set_param(c, 0x60, on, 56) == 0, "psy bass on");
     static float sig[480 * 220], res[480 * 220 * 2];
     for (size_t i = 0; i < frames * calls; i++)
     {
@@ -1004,10 +1051,10 @@ static void test_psy_bass(void)
 
     /* turning it off again and a reset must not crash or leak (ASan checks) */
     on[0] = 0;
-    set_param(c, 0x60, on, 48);
+    set_param(c, 0x60, on, 56);
     { static float t2[480 * 2]; run(c, t2, t2, frames); }
     on[0] = 1;
-    set_param(c, 0x60, on, 48);
+    set_param(c, 0x60, on, 56);
     { static float t2[480 * 2]; run(c, t2, t2, frames); }
     simple(c, EFFECT_CMD_RESET);
     { static float t2[480 * 2]; run(c, t2, t2, frames); }
@@ -1033,6 +1080,7 @@ int main(void)
     test_nldbass_ceiling();
     test_nldbass_leveler();
     test_nldbass_dry_cutoff();
+    test_nldbass_dynamic();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
