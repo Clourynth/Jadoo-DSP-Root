@@ -162,7 +162,7 @@ import com.jadoo.amp.audio.SurroundMode
 import com.jadoo.amp.settings.SavedEqPreset
 import com.jadoo.amp.ui.components.AppearanceSection
 import com.jadoo.amp.ui.components.EngineModeSection
-import com.jadoo.amp.ui.components.PsychoBassSection
+import com.jadoo.amp.ui.components.PsychoBassRow
 import com.jadoo.amp.ui.components.LanguageSection
 import com.jadoo.amp.ui.components.Entrance
 import com.jadoo.amp.ui.components.FeatureGroup
@@ -572,6 +572,7 @@ fun DashboardScreen(
     var helpDialog by remember { mutableStateOf<HelpContent?>(null) }
     var showSurroundPicker by remember { mutableStateOf(false) }
     var showParametricEq by remember { mutableStateOf(false) }
+    var showPsychoBass by remember { mutableStateOf(false) }
     val manualControlsEnabled = masterEnabled
     // Derive initial EQ-enabled state from the restored band gains so that after
     // orientation change or process death the toggle correctly reflects what the
@@ -1252,6 +1253,9 @@ fun DashboardScreen(
                                         valueLabel = "${String.format(Locale.US, "%.0f", mobileBassIntensity * 100)}%",
                                         onValueChange = onMobileBassIntensityChanged, steps = 100)
                                 }
+                                // EXPERIMENTAL (not in the original JadOO DSP): last in the effects list, speaker only
+                                GroupDivider()
+                                PsychoBassRow(masterEnabled = masterEnabled, onAdjust = { showPsychoBass = true })
                             }
                             if (onBt) {
                                 FeatureRow(
@@ -1384,6 +1388,27 @@ fun DashboardScreen(
                     state = liveChainState,
                     onNavigateBack = { showLiveChain = false }
                 )
+            }
+        }
+    }
+
+    // Psychoacoustic Bass settings page (same full-screen dialog as the parametric EQ)
+    if (showPsychoBass) {
+        Dialog(
+            onDismissRequest = { showPsychoBass = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            JadooScreenSurface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                PsychoBassScreen(onNavigateBack = { showPsychoBass = false })
             }
         }
     }
@@ -2942,13 +2967,6 @@ private fun SettingsScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 UpdatesCard()
-            }
-        }
-
-        // ── Psychoacoustic Bass (experimental) ────────────────────────────
-        Entrance(7) {
-            Column {
-                PsychoBassSection()
             }
         }
     }

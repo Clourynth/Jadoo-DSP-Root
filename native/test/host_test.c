@@ -698,7 +698,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 14, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 15, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -968,6 +968,68 @@ static void test_psy_only(void)
     AELI.release_effect(h);
 }
 
+/* Psychoacoustic bass per channel: right table + split flag */
+static void test_psy_split(void)
+{
+    const uint32_t fs = 48000;
+    const size_t frames = 480;
+    static float in0[480 * 2], buf[480 * 2];
+    for (size_t i = 0; i < frames; i++)
+    {
+        float s = 0.3f * sinf((float)(2 * PI * 60.0 * (double)i / fs));
+        in0[2 * i] = s; in0[2 * i + 1] = s;
+    }
+    effect_handle_t h = ready_float(fs);
+    CHECK(set_i(h, 0x02, 2) == 0, "psy only mode");
+    float left[14] = { 1, 20.0f, 200.0f, 200.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f }; /* left: amount 0 */
+    float right[14] = { 1, 20.0f, 200.0f, 200.0f, 4.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f }; /* split flag + right: amount 4 */
+    float bad[14]; memcpy(bad, right, sizeof bad); bad[3] = NAN;
+    float big[15] = {0};
+    CHECK(set_param(h, 0x60, left, 56) == 0, "left table accepted");
+    CHECK(set_param(h, 0x61, right, 56) == 0, "right table with split accepted");
+    CHECK(set_param(h, 0x61, big, 60) == -EINVAL, "right table of the wrong size refused");
+    CHECK(set_param(h, 0x61, bad, 56) == -EINVAL, "right table with NaN refused");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    int leftSame = 1;
+    double rd = 0;
+    for (size_t i = 0; i < frames; i++)
+    {
+        if (buf[2 * i] != in0[2 * i]) leftSame = 0;
+        rd += fabs((double)buf[2 * i + 1] - in0[2 * i + 1]);
+    }
+    CHECK(leftSame, "split: left (amount 0) is untouched");
+    CHECK(rd > 1e-3, "split: right (amount 4) carries harmonics (diff %g)", rd);
+    /* linked again: the right table is ignored and both channels follow the left one (amount 0) */
+    right[0] = 0.0f;
+    CHECK(set_param(h, 0x61, right, 56) == 0, "split off accepted");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    CHECK(memcmp(buf, in0, sizeof buf) == 0, "linked: both channels follow the left table");
+    /* linked with real amount: both channels are equal for equal input */
+    left[4] = 1.0f;
+    CHECK(set_param(h, 0x60, left, 56) == 0, "left amount 1");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    int eq = 1;
+    for (size_t i = 0; i < frames; i++)
+        if (buf[2 * i] != buf[2 * i + 1]) eq = 0;
+    CHECK(eq, "linked: equal input gives equal output on both channels");
+    /* split on again, same tables on both sides: both channels equal too (two mono instances equal one stereo one) */
+    right[0] = 1.0f; right[4] = 1.0f;
+    CHECK(set_param(h, 0x61, right, 56) == 0, "split with identical tables");
+    simple(h, EFFECT_CMD_RESET);
+    CHECK(set_i(h, 0x02, 2) == 0, "psy only mode after reset");
+    CHECK(set_param(h, 0x60, left, 56) == 0 && set_param(h, 0x61, right, 56) == 0, "tables again");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    eq = 1;
+    for (size_t i = 0; i < frames; i++)
+        if (buf[2 * i] != buf[2 * i + 1]) eq = 0;
+    CHECK(eq, "split with identical tables: both channels equal");
+    AELI.release_effect(h);
+}
+
 /* Psychoacoustic bass (experimental): protocol, and that it leaves the 1:1 path alone while off */
 static void test_psy_bass(void)
 {
@@ -1077,6 +1139,7 @@ int main(void)
     test_protocol_robustness();
     test_psy_bass();
     test_psy_only();
+    test_psy_split();
     test_nldbass_ceiling();
     test_nldbass_leveler();
     test_nldbass_dry_cutoff();

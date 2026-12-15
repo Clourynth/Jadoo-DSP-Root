@@ -714,6 +714,15 @@ class JadooDspService : Service() {
                 lastEnabled = it.enabled
             }
         }
+        serviceScope.launch {
+            // the bass enhancer only runs on the phone speaker: plugging in headphones or Bluetooth switches it off
+            var lastDevice: String? = null
+            _currentOutputDevice.collect {
+                if (lastDevice != null && lastDevice != it && libraryMode && _masterEnabled.value &&
+                    com.jadoo.amp.settings.PsychoBass.settings.value.enabled) applyLibrary()
+                lastDevice = it
+            }
+        }
 
         registerMediaSessionListener()
         restoreSession()
@@ -3261,11 +3270,17 @@ class JadooDspService : Service() {
         return removed.coerceIn(0.0, 0.95)
     }
 
-    /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
-    private fun sendPsychoBass() {
-        val st = NativeEngine.state.value
-        if (!st.created || st.outdatedModule) return
-        val s = com.jadoo.amp.settings.PsychoBass.settings.value
+    /** What goes to the engine for one channel's settings: the table, limiter ceiling, leveler and dynamic mode. */
+    private data class PsyWire(
+        val p: com.jadoo.amp.settings.PsychoBassSettings,
+        val ceiling: Float,
+        val levelTarget: Float,
+        val levelMax: Float,
+        val dyn: Boolean,
+        val margin: Float
+    )
+
+    private fun psyWireFor(s: com.jadoo.amp.settings.PsychoBassSettings): PsyWire {
         // Hardware headroom limit: no more harmonics than the volume leaves room for, so at full
         // volume the effect adds nothing and below it uses the room that is there. It depends on
         // the volume only, never on the signal, so it cannot pump.
@@ -3315,9 +3330,28 @@ class JadooDspService : Service() {
         // Soft limiter on the final sum at the point where the staged chain would reach full scale;
         // quantised so a slowly drifting value does not resend on every poll.
         val ceiling = if (s.headroomLimit) (Math.round(psyCeiling * 100f) / 100f).coerceAtLeast(0.05f) else 0f
-        val wire = listOf<Any>(p, ceiling, levelTarget, levelMaxQ, dyn, s.headroomMarginDb)
+        return PsyWire(p, ceiling, levelTarget, levelMaxQ, dyn, s.headroomMarginDb)
+    }
+
+    /** Only on the phone speaker: the switch is not even offered elsewhere. */
+    private fun psyEnabledNow() =
+        com.jadoo.amp.settings.PsychoBass.settings.value.enabled && _currentOutputDevice.value == "Phone Speaker"
+
+    /** EXPERIMENTAL Psychoacoustic Bass: sends the settings only when they changed. */
+    private fun sendPsychoBass() {
+        val st = NativeEngine.state.value
+        if (!st.created || st.outdatedModule) return
+        val s = com.jadoo.amp.settings.PsychoBass.settings.value
+        val on = psyEnabledNow()
+        val l = psyWireFor(s)
+        val rs = s.right
+        val split = !s.linked && rs != null
+        val r = if (split) psyWireFor(rs!!) else l
+        val wire = listOf<Any>(l, on, split, r)
         if (libPsySent == wire) return
-        if (NativeEngine.setPsychoBass(p, ceiling, levelTarget, levelMaxQ, dyn, s.headroomMarginDb) == 0) libPsySent = wire
+        val ok = NativeEngine.setPsychoBass(l.p.copy(enabled = on), l.ceiling, l.levelTarget, l.levelMax, l.dyn, l.margin) == 0 &&
+            NativeEngine.setPsychoBassRight(split, r.p, r.ceiling, r.levelTarget, r.levelMax, r.dyn, r.margin) == 0
+        if (ok) libPsySent = wire
     }
 
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =
@@ -3428,7 +3462,7 @@ class JadooDspService : Service() {
         val active = hasActiveDspFeatures()
         // Only the psychoacoustic bass: engine mode 2 runs it sample by sample, without the STFT block
         // (so no frame latency) and without the rest of the chain.
-        val psyOnly = !active && com.jadoo.amp.settings.PsychoBass.settings.value.enabled
+        val psyOnly = !active && psyEnabledNow()
         NativeEngine.setBypassMode(if (active) 0 else if (psyOnly) 2 else 1)
         _dspBypassed.value = !active && !psyOnly
         dspEngine.libraryState = if (active) DspEngine.LibraryState(

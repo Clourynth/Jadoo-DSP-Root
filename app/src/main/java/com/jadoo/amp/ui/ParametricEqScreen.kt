@@ -1122,7 +1122,7 @@ private fun BandSelector(
 // ═══════════════════════════════════════════════════════════
 
 @Composable
-private fun FilterTypePill(
+internal fun FilterTypePill(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,

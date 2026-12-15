@@ -170,9 +170,9 @@ void nldbass_destroy(nldbass_t *b)
 
 static float exp2_f(float x) { return exp2f(x); }
 
-void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
+void nldbass_process_stride(nldbass_t *b, const float *in, float *out, unsigned frames, unsigned stride)
 {
-    if (!b)
+    if (!b || stride < (unsigned)b->ch)
         return;
     const float third = b->p.sat_third, second = b->p.sat_second, blend = b->p.blend;
     const float ceil_hz_c = b->p.ceiling, knee = 0.9f * b->p.ceiling;
@@ -207,7 +207,7 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
         for (int k = 0; k < b->ch; k++)
         {
             chan_t *c = &b->c[k];
-            float x = in[n * (unsigned)b->ch + (unsigned)k];
+            float x = in[n * stride + (unsigned)k];
             if (!(x - x == 0.0f))
                 x = 0.0f;
             x = clampf(x, -10.0f, 10.0f);
@@ -288,7 +288,13 @@ void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
                     y = y < 0.0f ? -lim : lim;
                 }
             }
-            out[n * (unsigned)b->ch + (unsigned)k] = y;
+            out[n * stride + (unsigned)k] = y;
         }
     }
+}
+
+void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames)
+{
+    if (b)
+        nldbass_process_stride(b, in, out, frames, (unsigned)b->ch);
 }

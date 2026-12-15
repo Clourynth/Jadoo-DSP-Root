@@ -42,6 +42,7 @@ object NativeEngine {
     const val PARAM_POST_EQ = 0x0042
     const val PARAM_FRAME_MS = 0x0050
     const val PARAM_PSY_BASS = 0x0060
+    const val PARAM_PSY_BASS_R = 0x0061
     const val MBC_MAX_BANDS = 32
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
@@ -51,7 +52,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 14
+    const val EXPECTED_VERSION = 15
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -241,6 +242,32 @@ object NativeEngine {
         buf.putFloat(levelTargetDb.coerceIn(-90f, 0f)).putFloat(levelMaxDb.coerceIn(0f, 24f))
         buf.putFloat(if (dynamic) 1f else 0f).putFloat(dynMarginDb.coerceIn(0f, 12f))
         return writeParam(PARAM_PSY_BASS, buf.array())
+    }
+
+    /**
+     * Psychoacoustic bass, right channel: [split] false = the right channel follows the table of [setPsychoBass];
+     * true = it uses these settings (stereo only). 14 floats: split, then the same 13 fields as the main table.
+     */
+    @Synchronized
+    fun setPsychoBassRight(
+        split: Boolean,
+        p: com.jadoo.amp.settings.PsychoBassSettings,
+        ceiling: Float = 0f,
+        levelTargetDb: Float = -30f,
+        levelMaxDb: Float = 0f,
+        dynamic: Boolean = false,
+        dynMarginDb: Float = 3f
+    ): Int {
+        val q = p.clamped()
+        val buf = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(if (split) 1f else 0f)
+        buf.putFloat(q.floorHz).putFloat(q.ceilHz).putFloat(q.finalHpHz).putFloat(q.amount)
+        buf.putFloat(q.satSecond).putFloat(q.satThird).putFloat(q.blend)
+        buf.putFloat(ceiling.coerceIn(0f, 10f))
+        buf.putFloat(q.dryCutoffHz)
+        buf.putFloat(levelTargetDb.coerceIn(-90f, 0f)).putFloat(levelMaxDb.coerceIn(0f, 24f))
+        buf.putFloat(if (dynamic) 1f else 0f).putFloat(dynMarginDb.coerceIn(0f, 12f))
+        return writeParam(PARAM_PSY_BASS_R, buf.array())
     }
 
     /** Number of MBC bands in use (0 = MBC off). The bands themselves go in through [setMbcBand]. */

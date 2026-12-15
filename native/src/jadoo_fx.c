@@ -45,6 +45,8 @@
  *                             leveler target dB, leveler max boost dB (0 = off)  set
  *                             (experimental: NLD bass enhancer after "bankstown", see
  *                             experimental/nldbass; no added latency, keeps the original bass)
+ *   0x0061  psychoacoustic bass, right channel  14 floats: split (0 = right follows 0x0060, stereo only), then the
+ *                             same 13 fields as 0x0060 after 'enabled'; with split the 0x0060 table drives the left channel  set
  *   0x0100  engine version    int32                 get
  *   0x0101  sample rate       int32                 get
  *   0x0102  channel count     int32                 get
@@ -64,7 +66,7 @@
 #include "essential.h"
 #include "../experimental/nldbass/nldbass.h"
 
-#define JADOO_ENGINE_VERSION 14
+#define JADOO_ENGINE_VERSION 15
 
 static atomic_int g_live; /* diagnostic build: live instances in this process */
 #define JADOO_GAIN_MIN_DB (-12.0f)
@@ -117,6 +119,7 @@ enum
     JADOO_PARAM_POST_EQ = 0x0042,
     JADOO_PARAM_FRAME_MS = 0x0050, /* preferred frame duration, ms (float) */
     JADOO_PARAM_PSY_BASS = 0x0060, /* psychoacoustic bass table (13 floats) */
+    JADOO_PARAM_PSY_BASS_R = 0x0061, /* psychoacoustic bass, right channel table (split flag + 13 floats) */
     JADOO_PARAM_VERSION = 0x0100,
     JADOO_PARAM_SAMPLE_RATE = 0x0101,
     JADOO_PARAM_CHANNELS = 0x0102,
@@ -143,12 +146,16 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 #define JADOO_TYPE_UUID { 0x74e90d92, 0xcfc0, 0x4297, 0x802e, { 0x07, 0xee, 0x6d, 0x76, 0x30, 0xd0 } }
 #define JADOO_IMPL_UUID { 0x54f28b42, 0xa800, 0x4422, 0xacde, { 0x1a, 0x71, 0x8d, 0x01, 0x65, 0x91 } }
 
+/* Deviation (labelled): the flag says INSERT_LAST. With INSERT_FIRST the position in the session-0 chain follows the
+ * order in which the effects were created, and when the app started before the Dolby service this effect ended up
+ * BEFORE the Dolby effect, which then reprocessed the output (distortion until the effect was recreated). INSERT_LAST
+ * keeps it behind the effects that ask for the first positions, whatever the start order. (JamesDSP uses INSERT_FIRST.) */
 static const effect_descriptor_t jadoo_descriptor =
 {
     JADOO_TYPE_UUID,
     JADOO_IMPL_UUID,
     EFFECT_CONTROL_API_VERSION,
-    EFFECT_FLAG_TYPE_INSERT | EFFECT_FLAG_INSERT_FIRST,
+    EFFECT_FLAG_TYPE_INSERT | EFFECT_FLAG_INSERT_LAST,
     30,
     1,
     "JadOO DSP",
@@ -208,6 +215,8 @@ typedef struct
     atomic_int bypass;
     atomic_uint frameMsBits; /* requested frame duration, ms, float bits */
     atomic_int psyOn;                     /* psychoacoustic bass requested */
+    atomic_int psySplit;                  /* nonzero: the right channel has its own table (psyReqR); stereo only */
+    atomic_uint psyReqR[JADOO_PSY_FIELDS]; /* same fields as psyReq, for the right channel */
     atomic_uint psyReq[JADOO_PSY_FIELDS]; /* floor, ceil, final hp, amount, 2nd drive, 3rd drive, blend, limiter ceiling, dry high-pass Hz, leveler target dB, leveler max boost dB, dynamic headroom on, dynamic margin dB (float bits) */
     uint32_t curBlock;       /* block size currently configured for */
 
@@ -257,8 +266,10 @@ typedef struct
     uint32_t processCalls;
 
     /* psychoacoustic bass (created and freed on the audio thread, like the STFT buffers) */
-    nldbass_t *psy;
-    unsigned cPsy[JADOO_PSY_FIELDS];
+    nldbass_t *psy;          /* all channels share one parameter set (linked) */
+    nldbass_t *psyL, *psyR;  /* split: one mono instance per channel of a stereo stream */
+    unsigned cPsy[JADOO_PSY_FIELDS], cPsyR[JADOO_PSY_FIELDS];
+    int cPsySplit;
     int psyFailed;           /* creation failed: do not retry until the request changes */
 } jadoo_t;
 
@@ -536,15 +547,19 @@ static int stft_configure(jadoo_t *e)
 static void psy_free(jadoo_t *e)
 {
     nldbass_destroy(e->psy);
+    nldbass_destroy(e->psyL);
+    nldbass_destroy(e->psyR);
     e->psy = NULL;
+    e->psyL = NULL;
+    e->psyR = NULL;
     e->psyFailed = 0;
 }
 
-static void psy_fill_params(const jadoo_t *e, nldbass_params_t *p)
+static void psy_fill_params(const atomic_uint *req, nldbass_params_t *p)
 {
     float v[JADOO_PSY_FIELDS];
     for (int i = 0; i < JADOO_PSY_FIELDS; i++)
-        v[i] = bits_to_float(atomic_load_explicit(&e->psyReq[i], memory_order_relaxed));
+        v[i] = bits_to_float(atomic_load_explicit(&req[i], memory_order_relaxed));
     p->floor_hz = v[0];
     p->ceil_hz = v[1];
     p->final_hp = v[2];
@@ -560,56 +575,93 @@ static void psy_fill_params(const jadoo_t *e, nldbass_params_t *p)
     p->dyn_margin_db = v[12];
 }
 
-/* Brings the psychoacoustic bass in line with the request (up to NLDBASS_MAX_CH channels). */
+/* Brings the psychoacoustic bass in line with the request (up to NLDBASS_MAX_CH channels). With a split request
+ * on a stereo stream each channel gets its own mono instance (own parameters, leveler and peak measurement);
+ * otherwise one instance covers all channels exactly as before. */
 static void psy_refresh(jadoo_t *e)
 {
     const int want = atomic_load_explicit(&e->psyOn, memory_order_relaxed) != 0 &&
                      e->channelCount >= 1 && e->channelCount <= NLDBASS_MAX_CH;
     if (!want)
     {
-        if (e->psy != NULL || e->psyFailed)
+        if (e->psy != NULL || e->psyL != NULL || e->psyFailed)
             psy_free(e);
         return;
     }
-    unsigned now[JADOO_PSY_FIELDS];
+    const int split = atomic_load_explicit(&e->psySplit, memory_order_relaxed) != 0 && e->channelCount == 2;
+    if ((e->psy != NULL || e->psyL != NULL) && split != e->cPsySplit)
+        psy_free(e);
+    unsigned now[JADOO_PSY_FIELDS], nowR[JADOO_PSY_FIELDS];
     int changed = 0;
     for (int i = 0; i < JADOO_PSY_FIELDS; i++)
     {
         now[i] = atomic_load_explicit(&e->psyReq[i], memory_order_relaxed);
-        if (now[i] != e->cPsy[i])
+        nowR[i] = atomic_load_explicit(&e->psyReqR[i], memory_order_relaxed);
+        if (now[i] != e->cPsy[i] || (split && nowR[i] != e->cPsyR[i]))
             changed = 1;
     }
     nldbass_params_t p;
-    if (e->psy == NULL)
+    const int have = split ? (e->psyL != NULL && e->psyR != NULL) : (e->psy != NULL);
+    if (!have)
     {
         if (e->psyFailed && !changed)
             return;
-        e->psy = nldbass_create(e->sampleRate, (int)e->channelCount);
-        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
-            e->cPsy[i] = now[i];
-        if (e->psy == NULL)
+        psy_free(e);
+        if (split)
         {
+            e->psyL = nldbass_create(e->sampleRate, 1);
+            e->psyR = nldbass_create(e->sampleRate, 1);
+        }
+        else
+            e->psy = nldbass_create(e->sampleRate, (int)e->channelCount);
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+        {
+            e->cPsy[i] = now[i];
+            e->cPsyR[i] = nowR[i];
+        }
+        e->cPsySplit = split;
+        if ((split && (e->psyL == NULL || e->psyR == NULL)) || (!split && e->psy == NULL))
+        {
+            psy_free(e);
             e->psyFailed = 1;
             return;
         }
         e->psyFailed = 0;
-        psy_fill_params(e, &p);
-        nldbass_set_params(e->psy, &p);
+        psy_fill_params(e->psyReq, &p);
+        nldbass_set_params(split ? e->psyL : e->psy, &p);
+        if (split)
+        {
+            psy_fill_params(e->psyReqR, &p);
+            nldbass_set_params(e->psyR, &p);
+        }
         return;
     }
     if (changed)
     {
-        psy_fill_params(e, &p);
-        nldbass_set_params(e->psy, &p);
+        psy_fill_params(e->psyReq, &p);
+        nldbass_set_params(split ? e->psyL : e->psy, &p);
+        if (split)
+        {
+            psy_fill_params(e->psyReqR, &p);
+            nldbass_set_params(e->psyR, &p);
+        }
         for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+        {
             e->cPsy[i] = now[i];
+            e->cPsyR[i] = nowR[i];
+        }
     }
 }
 
 /* tmp holds n interleaved frames. */
 static void psy_apply(jadoo_t *e, float *tmp, size_t n)
 {
-    if (e->psy != NULL)
+    if (e->psyL != NULL && e->psyR != NULL)
+    {
+        nldbass_process_stride(e->psyL, tmp, tmp, (unsigned)n, 2);
+        nldbass_process_stride(e->psyR, tmp + 1, tmp + 1, (unsigned)n, 2);
+    }
+    else if (e->psy != NULL)
         nldbass_process(e->psy, tmp, tmp, (unsigned)n);
 }
 
@@ -1016,8 +1068,12 @@ static void reset_params(jadoo_t *e)
     {
         const float d[JADOO_PSY_FIELDS] = { 20.0f, 200.0f, 200.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -30.0f, 0.0f, 0.0f, 3.0f };
         for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+        {
             atomic_store_explicit(&e->psyReq[i], float_to_bits(d[i]), memory_order_relaxed);
+            atomic_store_explicit(&e->psyReqR[i], float_to_bits(d[i]), memory_order_relaxed);
+        }
     }
+    atomic_store_explicit(&e->psySplit, 0, memory_order_relaxed);
     psy_free(e);
     atomic_store_explicit(&e->bypass, 0, memory_order_relaxed);
     atomic_store_explicit(&e->limThrBits, float_to_bits(JADOO_LIM_DEFAULT_THRESHOLD_DB), memory_order_relaxed);
@@ -1181,7 +1237,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
         LOGI("process: e=%p %u Hz %u ch fmt %u acc %d frames %u psyOn %d psy %d bypass %d enabled %d",
              (void *)e, e->sampleRate, e->channelCount, (unsigned)e->format, (int)e->accessMode,
              (unsigned)frames, atomic_load_explicit(&e->psyOn, memory_order_relaxed),
-             e->psy != NULL, atomic_load_explicit(&e->bypass, memory_order_relaxed),
+             e->psy != NULL || e->psyL != NULL, atomic_load_explicit(&e->bypass, memory_order_relaxed),
              atomic_load_explicit(&e->enabled, memory_order_relaxed));
     }
     const int acc = e->accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE;
@@ -1476,6 +1532,21 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
             atomic_store_explicit(&e->psyReq[i], float_to_bits(v[1 + i]), memory_order_relaxed);
         atomic_store_explicit(&e->psyOn, v[0] != 0.0f, memory_order_relaxed);
         LOGI("psy params: e=%p on %.0f amount %.3f ceiling %.3f dry %.0f", (void *)e, v[0], v[4], v[8], v[9]);
+        return 0;
+    }
+    case JADOO_PARAM_PSY_BASS_R:
+    {
+        float v[1 + JADOO_PSY_FIELDS];
+        if (p->vsize != sizeof v)
+            return -EINVAL;
+        memcpy(v, val, sizeof v);
+        for (int i = 0; i < 1 + JADOO_PSY_FIELDS; i++)
+            if (v[i] != v[i])
+                return -EINVAL;
+        for (int i = 0; i < JADOO_PSY_FIELDS; i++)
+            atomic_store_explicit(&e->psyReqR[i], float_to_bits(v[1 + i]), memory_order_relaxed);
+        atomic_store_explicit(&e->psySplit, v[0] != 0.0f, memory_order_relaxed);
+        LOGI("psy right params: e=%p split %.0f amount %.3f", (void *)e, v[0], v[4]);
         return 0;
     }
     case JADOO_PARAM_BYPASS:

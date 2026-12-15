@@ -21,7 +21,12 @@ private val Context.psyDataStore by preferencesDataStore(name = "psycho_bass")
  * is kept in the repository but is not used by this build.
  */
 data class PsychoBassSettings(
+    /** Master switch (the main object only). */
     val enabled: Boolean = false,
+    /** True: one set of settings drives both channels (the fields below). False: [right] drives the right channel. */
+    val linked: Boolean = true,
+    /** Settings of the right channel while [linked] is false; null = not set yet (same as the left). Main object only. */
+    val right: PsychoBassSettings? = null,
     val floorHz: Float = 20f,
     val ceilHz: Float = 200f,
     val finalHpHz: Float = 200f,
@@ -43,7 +48,24 @@ data class PsychoBassSettings(
     val levelTargetDb: Float = -30f,
     val levelMaxDb: Float = 9f,
 ) {
-    fun clamped() = copy(
+    /** The settings of the left (or both) channel as a plain channel object, without master switch or right channel. */
+    fun asChannel() = copy(enabled = false, linked = true, right = null)
+
+    /** True when the right channel runs its own settings. */
+    val split: Boolean get() = !linked && right != null
+
+    /** Applies [f] to the left channel (or both, when linked) or to the right channel; the master fields stay. */
+    fun editChannel(rightSide: Boolean, f: (PsychoBassSettings) -> PsychoBassSettings): PsychoBassSettings =
+        if (!rightSide || linked) {
+            val n = f(this)
+            n.copy(enabled = enabled, linked = linked, right = right)
+        } else {
+            copy(right = f(right ?: asChannel()).asChannel())
+        }
+
+    fun clamped(): PsychoBassSettings = clampedChannel().copy(right = right?.clampedChannel()?.asChannel())
+
+    private fun clampedChannel() = copy(
         floorHz = floorHz.coerceIn(10f, 250f),
         ceilHz = ceilHz.coerceIn(10f, 250f),
         finalHpHz = finalHpHz.coerceIn(10f, 250f),
@@ -70,6 +92,8 @@ object PsychoBass {
     private val HL = booleanPreferencesKey("headroom_limit")
     private val HM = floatPreferencesKey("headroom_margin_db")
     private val DY = booleanPreferencesKey("dynamic_headroom")
+    private val LK = booleanPreferencesKey("linked")
+    private val RT = androidx.datastore.preferences.core.stringPreferencesKey("right_channel")
     private val LE = booleanPreferencesKey("leveler_enabled")
     private val DC = floatPreferencesKey("dry_cutoff_hz")
     private val LT = floatPreferencesKey("leveler_target_db")
@@ -101,6 +125,8 @@ object PsychoBass {
             headroomLimit = p[HL] ?: d.headroomLimit,
             headroomMarginDb = p[HM] ?: d.headroomMarginDb,
             dynamicHeadroom = p[DY] ?: d.dynamicHeadroom,
+            linked = p[LK] ?: d.linked,
+            right = p[RT]?.let { decodeChannel(it) },
             levelerEnabled = p[LE] ?: d.levelerEnabled,
             dryCutoffHz = p[DC] ?: d.dryCutoffHz,
             levelTargetDb = p[LT] ?: d.levelTargetDb,
@@ -117,8 +143,24 @@ object PsychoBass {
         scope.launch {
             app.psyDataStore.edit {
                 it[ON] = n.enabled; it[FLOOR] = n.floorHz; it[CEIL] = n.ceilHz; it[FHP] = n.finalHpHz
-                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit; it[HM] = n.headroomMarginDb; it[DY] = n.dynamicHeadroom; it[LE] = n.levelerEnabled; it[DC] = n.dryCutoffHz; it[LT] = n.levelTargetDb; it[LM] = n.levelMaxDb
+                it[AMT] = n.amount; it[S2] = n.satSecond; it[S3] = n.satThird; it[BL] = n.blend; it[HL] = n.headroomLimit; it[HM] = n.headroomMarginDb; it[DY] = n.dynamicHeadroom; it[LK] = n.linked; if (n.right != null) it[RT] = encodeChannel(n.right) else it.remove(RT); it[LE] = n.levelerEnabled; it[DC] = n.dryCutoffHz; it[LT] = n.levelTargetDb; it[LM] = n.levelMaxDb
             }
         }
     }
+}
+
+private fun encodeChannel(c: PsychoBassSettings): String = listOf(
+    c.floorHz, c.ceilHz, c.finalHpHz, c.amount, c.satSecond, c.satThird, c.blend,
+    if (c.headroomLimit) 1f else 0f, c.headroomMarginDb, if (c.dynamicHeadroom) 1f else 0f,
+    c.dryCutoffHz, if (c.levelerEnabled) 1f else 0f, c.levelTargetDb, c.levelMaxDb
+).joinToString(",")
+
+private fun decodeChannel(text: String): PsychoBassSettings? {
+    val v = text.split(",").map { it.toFloatOrNull() ?: return null }
+    if (v.size != 14) return null
+    return PsychoBassSettings(
+        floorHz = v[0], ceilHz = v[1], finalHpHz = v[2], amount = v[3], satSecond = v[4], satThird = v[5], blend = v[6],
+        headroomLimit = v[7] != 0f, headroomMarginDb = v[8], dynamicHeadroom = v[9] != 0f,
+        dryCutoffHz = v[10], levelerEnabled = v[11] != 0f, levelTargetDb = v[12], levelMaxDb = v[13]
+    ).clamped()
 }

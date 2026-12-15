@@ -43,6 +43,9 @@ void nldbass_destroy(nldbass_t *b);
 void nldbass_set_params(nldbass_t *b, const nldbass_params_t *p);
 /* Interleaved, in place allowed. */
 void nldbass_process(nldbass_t *b, const float *in, float *out, unsigned frames);
+/* Same, but the frames are `stride` floats apart (stride >= channels): lets a mono instance work on one channel of an
+ * interleaved stereo buffer (pass in + channel index). In-place is fine. */
+void nldbass_process_stride(nldbass_t *b, const float *in, float *out, unsigned frames, unsigned stride);
 
 #ifdef __cplusplus
 }
