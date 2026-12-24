@@ -698,7 +698,7 @@ static void test_protocol_robustness(void)
     int32_t v = 0;
     float f = 0;
 
-    CHECK(get_param(h, 0x100, &v) == 0 && v == 15, "version %d", v);
+    CHECK(get_param(h, 0x100, &v) == 0 && v == 16, "version %d", v);
     CHECK(get_param(h, 0x777, &v) == -EINVAL, "unknown get id");
     CHECK(set_f(h, 0x777, 0) == -EINVAL, "unknown set id");
     CHECK(set_f(h, 0x01, 1.0f) == -EINVAL, "retired stage 1 gain id refused");
@@ -764,6 +764,7 @@ static void test_protocol_robustness(void)
 
 
 #include "nldbass.h"
+#include "jeq.h"
 /* The soft limiter on the final sum: identity below the knee, never above the ceiling */
 static void test_nldbass_ceiling(void)
 {
@@ -1124,6 +1125,216 @@ static void test_psy_bass(void)
     AELI.release_effect(h);
 }
 
+/* ---- zero-latency 15-band equalizer (experimental/jeq) ---- */
+
+static float band_freq_for_test(int i)
+{
+    static const float f[JEQ_BANDS] = { 25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000 };
+    return f[i];
+}
+
+static void jeq_table(float *t, int mode, int region, int outLim, float thrDb, const float *gains)
+{
+    memset(t, 0, JEQ_FIELDS * sizeof(float));
+    t[0] = 1; t[1] = (float)mode; t[3] = (float)region; t[4] = (float)outLim;
+    t[5] = thrDb; t[6] = 60.0f; t[7] = 0.0f;
+    for (int i = 0; i < JEQ_BANDS; i++)
+        t[8 + i] = gains ? gains[i] : 0.0f;
+}
+
+/* steady-state level in dB of a sine through the equalizer (and the output stage) */
+static double jeq_tone_db(jeq_t *q, double fs, double f, double a, int viaOutput)
+{
+    const unsigned n = (unsigned)(fs * 0.8), skip = (unsigned)(fs * 0.4);
+    float *x = (float *)malloc(n * sizeof(float));
+    double sr = 0, si = 0, cnt = 0;
+    for (unsigned i = 0; i < n; i++)
+        x[i] = (float)(a * sin(2 * PI * f * (double)i / fs));
+    jeq_reset(q);
+    jeq_process(q, x, n, 1);
+    if (viaOutput)
+        jeq_output(q, x, n, 1);
+    for (unsigned i = skip; i < n; i++)
+    {
+        const double ph = 2 * PI * f * (double)i / fs;
+        sr += x[i] * sin(ph); si += x[i] * cos(ph); cnt++;
+    }
+    free(x);
+    return 20 * log10(2 * sqrt(sr * sr + si * si) / cnt / a);
+}
+
+static void test_jeq(void)
+{
+    const double fs = 48000;
+    static const float fr[] = { 40, 100, 250, 630, 1600, 4000, 10000 };
+    const float g[JEQ_BANDS] = { 6, 6, 4, 2, 0, -2, -4, -6, -3, 0, 3, 6, 6, 3, 0 };
+    float t[JEQ_FIELDS];
+    jeq_t *q = jeq_create((float)fs);
+    CHECK(q != NULL, "jeq create");
+    CHECK(jeq_create(100.0f) == NULL, "jeq refuses a tiny sample rate");
+
+    /* the curve itself: a uniform gain stays uniform (both interpolations) */
+    {
+        float u[JEQ_BANDS];
+        for (int i = 0; i < JEQ_BANDS; i++) u[i] = 5.0f;
+        for (int m = 0; m < 2; m++)
+            for (float f = 10; f < 23000; f *= 1.37f)
+                CHECK(fabsf(jeq_curve_db(u, m, f) - 5.0f) < 1e-4f, "flat curve %d at %.0f Hz", m, f);
+        for (int i = 0; i < JEQ_BANDS; i++)
+            CHECK(fabsf(jeq_curve_db(g, 0, band_freq_for_test(i)) - g[i]) < 1e-3f, "curve passes through band %d", i);
+    }
+    /* FIR minimum phase and IIR order 12 and 4 follow the curve */
+    const int modes[3] = { 0, 5, 1 };
+    const double tol[3] = { 0.1, 0.25, 1.2 };
+    for (int mi = 0; mi < 3; mi++)
+    {
+        jeq_table(t, modes[mi], 0, 0, -0.1f, g);
+        jeq_set_params(q, t);
+        double worst = 0;
+        for (unsigned k = 0; k < sizeof fr / sizeof fr[0]; k++)
+        {
+            const double m = jeq_tone_db(q, fs, fr[k], 0.1, 0);
+            const double e = fabs(m - jeq_curve_db(g, 0, fr[k]));
+            if (e > worst) worst = e;
+        }
+        CHECK(worst < tol[mi], "mode %d follows the curve within %.2f dB (worst %.3f)", modes[mi], tol[mi], worst);
+    }
+    /* flat curve: the signal is left alone, with no delay */
+    for (int mi = 0; mi < 2; mi++)
+    {
+        float x[600];
+        memset(x, 0, sizeof x);
+        x[0] = 1.0f;
+        jeq_table(t, modes[mi], 0, 0, -0.1f, NULL);
+        jeq_set_params(q, t);
+        jeq_reset(q);
+        jeq_process(q, x, 600, 1);
+        double rest = 0;
+        for (int i = 1; i < 600; i++) rest += fabs((double)x[i]);
+        CHECK(fabsf(x[0] - 1.0f) < 2e-3f && rest < 5e-3, "flat mode %d: impulse passes at once (%.4f, rest %.5f)", modes[mi], x[0], rest);
+    }
+    /* minimum phase: a boosted curve has its impulse response from the first sample on */
+    {
+        float x[64];
+        memset(x, 0, sizeof x);
+        x[0] = 1.0f;
+        jeq_table(t, 0, 0, 0, -0.1f, g);
+        jeq_set_params(q, t);
+        jeq_reset(q);
+        jeq_process(q, x, 64, 1);
+        CHECK(fabsf(x[0]) > 0.3f, "FIR is minimum phase: first sample carries the response (%.3f)", x[0]);
+    }
+    /* boost-only limiter: only the boosted region is pulled down, the rest of the sound keeps its level */
+    {
+        float b[JEQ_BANDS];
+        for (int i = 0; i < JEQ_BANDS; i++) b[i] = i < 4 ? 12.0f : 0.0f;
+        const unsigned n = (unsigned)(fs * 1.0), skip = (unsigned)(fs * 0.5);
+        float *x = (float *)malloc(n * sizeof(float)), *y = (float *)malloc(n * sizeof(float));
+        double ampHigh[2], peak[2];
+        for (int variant = 0; variant < 2; variant++)
+        {
+            for (unsigned i = 0; i < n; i++)
+            {
+                const double ph = (double)i / fs;
+                x[i] = (float)(0.25 * sin(2 * PI * 63.0 * ph) + 0.1 * sin(2 * PI * 4000.0 * ph));
+            }
+            jeq_table(t, 5, variant == 0, variant == 1, -6.0f, b); /* 0: boost-only limiter, 1: output limiter */
+            jeq_set_params(q, t);
+            jeq_reset(q);
+            jeq_process(q, x, n, 1);
+            jeq_output(q, x, n, 1);
+            memcpy(y, x, n * sizeof(float));
+            double sr = 0, si = 0, cnt = 0, pk = 0;
+            for (unsigned i = skip; i < n; i++)
+            {
+                const double ph = 2 * PI * 4000.0 * (double)i / fs;
+                sr += y[i] * sin(ph); si += y[i] * cos(ph); cnt++;
+                if (fabs((double)y[i]) > pk) pk = fabs((double)y[i]);
+            }
+            ampHigh[variant] = 2 * sqrt(sr * sr + si * si) / cnt;
+            peak[variant] = pk;
+        }
+        free(x); free(y);
+        CHECK(peak[0] < 0.53 && peak[1] < 0.53, "both limiters keep the peak under -6 dB (%.3f, %.3f)", peak[0], peak[1]);
+        CHECK(ampHigh[0] > 0.09, "boost-only limiter leaves the 4 kHz tone alone (%.3f of 0.1)", ampHigh[0]);
+        CHECK(ampHigh[1] < 0.075, "the output limiter pumps the 4 kHz tone (%.3f of 0.1)", ampHigh[1]);
+    }
+    /* post gain */
+    {
+        float x[480];
+        for (int i = 0; i < 480; i++) x[i] = 0.1f;
+        jeq_table(t, 5, 0, 0, -0.1f, NULL);
+        t[7] = 6.0f;
+        jeq_set_params(q, t);
+        jeq_output(q, x, 480, 1);
+        CHECK(fabsf(x[100] - 0.1f * 1.9953f) < 1e-3f, "post gain +6 dB (%.4f)", x[100]);
+    }
+    /* odd input: NaN and stereo */
+    {
+        float x[400];
+        for (int i = 0; i < 400; i++) x[i] = (i == 10) ? NAN : 0.1f;
+        jeq_table(t, 0, 1, 1, -3.0f, g);
+        jeq_set_params(q, t);
+        jeq_reset(q);
+        jeq_process(q, x, 200, 2);
+        jeq_output(q, x, 200, 2);
+        int ok = 1;
+        for (int i = 0; i < 400; i++) if (!(x[i] - x[i] == 0.0f)) ok = 0;
+        CHECK(ok, "NaN in, finite out (stereo)");
+    }
+    jeq_destroy(q);
+}
+
+/* the equalizer in the engine: parameter 0x70, zero latency in mode 2, ordinary chain in mode 0 */
+static void test_jeq_engine(void)
+{
+    const uint32_t fs = 48000;
+    const size_t frames = 480;
+    static float in0[480 * 2], buf[480 * 2];
+    for (size_t i = 0; i < frames; i++)
+    {
+        const float s = 0.2f * sinf((float)(2 * PI * 1000.0 * (double)i / fs));
+        in0[2 * i] = s; in0[2 * i + 1] = s;
+    }
+    float g[JEQ_BANDS];
+    for (int i = 0; i < JEQ_BANDS; i++) g[i] = 6.0f;
+    float t[JEQ_FIELDS];
+    jeq_table(t, 0, 0, 0, -0.1f, g);
+    effect_handle_t h = ready_float(fs);
+    CHECK(set_param(h, 0x70, t, 4 * JEQ_FIELDS - 4) == -EINVAL, "jeq table of the wrong size refused");
+    t[9] = NAN;
+    CHECK(set_param(h, 0x70, t, 4 * JEQ_FIELDS) == -EINVAL, "jeq table with NaN refused");
+    t[9] = 6.0f;
+    CHECK(set_i(h, 0x02, 2) == 0, "mode 2");
+    CHECK(set_param(h, 0x70, t, 4 * JEQ_FIELDS) == 0, "jeq table accepted");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    double e0 = 0, e1 = 0;
+    for (size_t i = 100; i < frames; i++) { e0 += fabs((double)in0[2 * i]); e1 += fabs((double)buf[2 * i]); }
+    CHECK(e1 > 1.9 * e0 && e1 < 2.1 * e0, "+6 dB at once, no delay (ratio %.3f)", e1 / e0);
+    t[0] = 0;
+    CHECK(set_param(h, 0x70, t, 4 * JEQ_FIELDS) == 0, "jeq off");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    CHECK(memcmp(buf, in0, sizeof buf) == 0, "jeq off in mode 2: input untouched");
+    t[0] = 1;
+    CHECK(set_param(h, 0x70, t, 4 * JEQ_FIELDS) == 0, "jeq on again");
+    CHECK(set_i(h, 0x02, 0) == 0, "mode 0");
+    for (int k = 0; k < 8; k++)
+    {
+        memcpy(buf, in0, sizeof buf);
+        run(h, buf, buf, frames);
+    }
+    int finite = 1;
+    for (size_t i = 0; i < frames * 2; i++) if (!(buf[i] - buf[i] == 0.0f)) finite = 0;
+    CHECK(finite, "jeq inside the normal chain: finite output");
+    CHECK(set_i(h, 0x02, 1) == 0, "bypass");
+    memcpy(buf, in0, sizeof buf);
+    run(h, buf, buf, frames);
+    CHECK(memcmp(buf, in0, sizeof buf) == 0, "bypass is bit exact with jeq on");
+    AELI.release_effect(h);
+}
+
 int main(void)
 {
     test_descriptor();
@@ -1144,6 +1355,8 @@ int main(void)
     test_nldbass_leveler();
     test_nldbass_dry_cutoff();
     test_nldbass_dynamic();
+    test_jeq();
+    test_jeq_engine();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

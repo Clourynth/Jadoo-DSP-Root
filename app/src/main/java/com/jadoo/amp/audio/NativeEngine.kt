@@ -43,6 +43,7 @@ object NativeEngine {
     const val PARAM_FRAME_MS = 0x0050
     const val PARAM_PSY_BASS = 0x0060
     const val PARAM_PSY_BASS_R = 0x0061
+    const val PARAM_JEQ = 0x0070
     const val MBC_MAX_BANDS = 32
     const val PARAM_VERSION = 0x0100
     const val PARAM_SAMPLE_RATE = 0x0101
@@ -52,7 +53,7 @@ object NativeEngine {
     const val PARAM_CLIP_HITS = 0x0105
 
     /** The library this app expects; an older module reports a lower number. */
-    const val EXPECTED_VERSION = 15
+    const val EXPECTED_VERSION = 16
 
     const val GAIN_MIN_DB = -12f
     const val GAIN_MAX_DB = 12f
@@ -215,6 +216,17 @@ object NativeEngine {
     /** Preferred frame duration in ms (DP's own knob): the block is the next power of two of it. */
     @Synchronized
     fun setFrameMs(ms: Float): Int = writeParam(PARAM_FRAME_MS, floatBytes(ms.coerceIn(2f, 100f)))
+
+    /** Zero-latency EQ + limiters (module v0.10.0+): 23 floats, layout as in native/experimental/jeq/jeq.h. */
+    fun setZeroEq(p: com.jadoo.amp.settings.ZeroEqSettings): Int {
+        val q = p.clamped()
+        val buf = ByteBuffer.allocate(23 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(if (q.enabled) 1f else 0f).putFloat(q.mode.toFloat()).putFloat(if (q.makima) 1f else 0f)
+        buf.putFloat(if (q.boostOnlyLimiter) 1f else 0f).putFloat(if (q.outputLimiter) 1f else 0f)
+        buf.putFloat(q.thresholdDb).putFloat(q.releaseMs).putFloat(q.postGainDb)
+        for (g in q.gains) buf.putFloat(g)
+        return writeParam(PARAM_JEQ, buf.array())
+    }
 
     /**
      * EXPERIMENTAL Psychoacoustic Bass (not part of the original JadOO DSP): an NLD bass enhancer

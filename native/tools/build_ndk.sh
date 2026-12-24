@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 CC=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android29-clang)
 mkdir -p build/ndk
 "$CC" -std=gnu11 -O2 -fPIC -shared -fvisibility=hidden -Ithird_party \
-  src/jadoo_fx.c -llog -lm \
+  src/jadoo_fx.c experimental/nldbass/nldbass.c experimental/jeq/jeq.c -Iexperimental/nldbass -Iexperimental/jeq -llog -lm \
   -Wl,--build-id=sha1 -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \
   -Wl,-z,max-page-size=16384 -Wl,-soname,libjadoodsp.so \
   -o build/ndk/libjadoodsp.so

@@ -33,17 +33,22 @@ done
 $ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
   -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
   -ffunction-sections -fdata-sections \
-  -Wall -Wextra -Ithird_party -Iexperimental/nldbass \
+  -Wall -Wextra -Ithird_party -Iexperimental/nldbass -Iexperimental/jeq \
   src/jadoo_fx.c -o $OUT/jadoo_fx.o
 $ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
   -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
   -ffunction-sections -fdata-sections \
-  -Wall -Wextra -Ithird_party -Iexperimental/nldbass \
+  -Wall -Wextra -Ithird_party -Iexperimental/nldbass -Iexperimental/jeq \
   experimental/nldbass/nldbass.c -o $OUT/nldbass.o
+$ZIG -target aarch64-linux-gnu -std=gnu11 -O2 -fPIC -c \
+  -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -mno-outline-atomics \
+  -ffunction-sections -fdata-sections \
+  -Wall -Wextra -Ithird_party -Iexperimental/nldbass -Iexperimental/jeq \
+  experimental/jeq/jeq.c -o $OUT/jeq.o
 
 # step 2: link without any libc of zig's own
 $ZIG -target aarch64-linux-gnu -shared -nostdlib \
-  $OUT/jadoo_fx.o $OUT/nldbass.o \
+  $OUT/jadoo_fx.o $OUT/nldbass.o $OUT/jeq.o \
   $STUBS/liblog.so $STUBS/libm.so $STUBS/libc.so \
   -Wl,--no-as-needed -Wl,--gc-sections -Wl,--build-id=sha1 \
   -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \

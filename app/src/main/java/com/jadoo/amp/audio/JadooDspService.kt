@@ -689,6 +689,7 @@ class JadooDspService : Service() {
         // The stored engine mode has to be known before the first attach.
         runBlocking { EngineMode.load(this@JadooDspService) }
         runBlocking { com.jadoo.amp.settings.PsychoBass.load(this@JadooDspService) }
+        runBlocking { com.jadoo.amp.settings.ZeroEq.load(this@JadooDspService) }
         appliedMode = EngineMode.mode.value
         dspEngine.libraryBlocked = libraryMode
         serviceScope.launch {
@@ -710,6 +711,16 @@ class JadooDspService : Service() {
                 if (libraryMode && _masterEnabled.value) {
                     // turning it on or off changes which engine path runs (bypass / psy only / chain)
                     if (lastEnabled != null && lastEnabled != it.enabled) applyLibrary() else sendPsychoBass()
+                }
+                lastEnabled = it.enabled
+            }
+        }
+        serviceScope.launch {
+            var lastEnabled: Boolean? = null
+            com.jadoo.amp.settings.ZeroEq.settings.collect {
+                if (libraryMode && _masterEnabled.value) {
+                    // on/off changes which engine path runs (bypass / zero-latency only / chain)
+                    if (lastEnabled != null && lastEnabled != it.enabled) applyLibrary() else sendZeroEq()
                 }
                 lastEnabled = it.enabled
             }
@@ -3243,6 +3254,7 @@ class JadooDspService : Service() {
     private var libPostSentValid = false
     private var libFrameSent: Float? = null
     private var libPsySent: List<Any>? = null
+    private var libZeqSent: com.jadoo.amp.settings.ZeroEqSettings? = null
 
     /** Largest |signal| that reaches the effect (linear, 1 = full scale): the system volume's digital attenuation. */
     @Volatile private var psySignalPeak = 1f
@@ -3354,6 +3366,15 @@ class JadooDspService : Service() {
         if (ok) libPsySent = wire
     }
 
+    /** EXPERIMENTAL zero-latency EQ: sends the settings only when they changed. */
+    private fun sendZeroEq() {
+        val st = NativeEngine.state.value
+        if (!st.created || st.outdatedModule) return
+        val s = com.jadoo.amp.settings.ZeroEq.settings.value
+        if (libZeqSent == s) return
+        if (NativeEngine.setZeroEq(s) == 0) libZeqSent = s
+    }
+
     private fun sameSpec(a: MbcBandSpec, b: MbcBandSpec) =
         a.cutoffFrequency == b.cutoffFrequency && a.attackTime == b.attackTime &&
             a.releaseTime == b.releaseTime && a.ratio == b.ratio && a.threshold == b.threshold &&
@@ -3401,6 +3422,7 @@ class JadooDspService : Service() {
             libPostSentValid = false
             libFrameSent = null
             libPsySent = null
+            libZeqSent = null
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < libraryRetryAtMs) {
                 _dspBypassed.value = true
@@ -3422,6 +3444,7 @@ class JadooDspService : Service() {
         val eq = libraryEqCurve()
         val (trimDb, limiterHeadroomDb) = libraryStaging(eq)
         sendPsychoBass()
+        sendZeroEq()
         val bluetoothPlan = onBluetoothPlan()
         val sbc = sbcDynamicsActive()
         val tubeMakeup = if (bluetoothPlan && tubeOn && !dspEngine.tubeEnhancerFailed) DspEngine.BT_TUBE_MAKEUP_DB else 0f
@@ -3462,7 +3485,7 @@ class JadooDspService : Service() {
         val active = hasActiveDspFeatures()
         // Only the psychoacoustic bass: engine mode 2 runs it sample by sample, without the STFT block
         // (so no frame latency) and without the rest of the chain.
-        val psyOnly = !active && psyEnabledNow()
+        val psyOnly = !active && (psyEnabledNow() || com.jadoo.amp.settings.ZeroEq.settings.value.enabled)
         NativeEngine.setBypassMode(if (active) 0 else if (psyOnly) 2 else 1)
         _dspBypassed.value = !active && !psyOnly
         dspEngine.libraryState = if (active) DspEngine.LibraryState(

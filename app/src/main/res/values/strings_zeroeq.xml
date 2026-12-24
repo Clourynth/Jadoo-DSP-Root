@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="zeq_group">Experimental equalizer</string>
+    <string name="zeq_switch">Zero-latency equalizer</string>
+    <string name="zeq_sub_on">On. Runs sample by sample in the Native Engine.</string>
+    <string name="zeq_sub_off">Off. 15 bands, FIR or IIR, no added latency.</string>
+    <string name="zeq_sub_unavailable">Needs the Native Engine with module v0.10.0 or newer.</string>
+    <string name="zeq_adjust">Adjust</string>
+    <string name="zeq_title">Zero-latency equalizer</string>
+    <string name="zeq_page_summary">Experimental. 15 bands, a method like the JamesDSP equalizer. Independent of the JadOO equalizer.</string>
+    <string name="zeq_mode">Filter type</string>
+    <string name="zeq_mode_fir">FIR</string>
+    <string name="zeq_mode_iir">IIR %1$d</string>
+    <string name="zeq_interp">Curve between bands</string>
+    <string name="zeq_interp_pchip">PCHIP</string>
+    <string name="zeq_interp_makima">Makima</string>
+    <string name="zeq_bands">Bands</string>
+    <string name="zeq_band_fmt">%1$s Hz: %2$s dB</string>
+    <string name="zeq_boost_limiter">Boost-only limiter</string>
+    <string name="zeq_boost_limiter_on">Only the frequencies the equalizer boosts are limited; the rest does not pump.</string>
+    <string name="zeq_boost_limiter_off">Off. A strong boost can clip.</string>
+    <string name="zeq_out_limiter">Output limiter</string>
+    <string name="zeq_out_limiter_on">Peak limiter on the whole output (instant attack).</string>
+    <string name="zeq_out_limiter_off">Off.</string>
+    <string name="zeq_threshold">Threshold: %1$s dB</string>
+    <string name="zeq_threshold_desc">Level above which the limiters act.</string>
+    <string name="zeq_release">Release: %1$s ms</string>
+    <string name="zeq_release_desc">How fast the limiters let go.</string>
+    <string name="zeq_postgain">Post gain: %1$s dB</string>
+    <string name="zeq_postgain_desc">Gain after the equalizer and before the output limiter.</string>
+</resources>

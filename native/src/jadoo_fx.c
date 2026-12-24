@@ -65,8 +65,9 @@
 
 #include "essential.h"
 #include "../experimental/nldbass/nldbass.h"
+#include "../experimental/jeq/jeq.h"
 
-#define JADOO_ENGINE_VERSION 15
+#define JADOO_ENGINE_VERSION 16
 
 static atomic_int g_live; /* diagnostic build: live instances in this process */
 #define JADOO_GAIN_MIN_DB (-12.0f)
@@ -120,6 +121,7 @@ enum
     JADOO_PARAM_FRAME_MS = 0x0050, /* preferred frame duration, ms (float) */
     JADOO_PARAM_PSY_BASS = 0x0060, /* psychoacoustic bass table (13 floats) */
     JADOO_PARAM_PSY_BASS_R = 0x0061, /* psychoacoustic bass, right channel table (split flag + 13 floats) */
+    JADOO_PARAM_JEQ = 0x0070, /* zero-latency 15-band equalizer + limiters (JEQ_FIELDS floats) */
     JADOO_PARAM_VERSION = 0x0100,
     JADOO_PARAM_SAMPLE_RATE = 0x0101,
     JADOO_PARAM_CHANNELS = 0x0102,
@@ -214,6 +216,7 @@ typedef struct
     atomic_uint postReq[JADOO_POST_EQ_BANDS][2];        /* cutoff, gain float bits   */
     atomic_int bypass;
     atomic_uint frameMsBits; /* requested frame duration, ms, float bits */
+    atomic_uint jeqReq[JEQ_FIELDS];       /* zero-latency equalizer table (float bits), field 0 = enabled */
     atomic_int psyOn;                     /* psychoacoustic bass requested */
     atomic_int psySplit;                  /* nonzero: the right channel has its own table (psyReqR); stereo only */
     atomic_uint psyReqR[JADOO_PSY_FIELDS]; /* same fields as psyReq, for the right channel */
@@ -271,6 +274,11 @@ typedef struct
     unsigned cPsy[JADOO_PSY_FIELDS], cPsyR[JADOO_PSY_FIELDS];
     int cPsySplit;
     int psyFailed;           /* creation failed: do not retry until the request changes */
+
+    /* zero-latency equalizer (created, designed and freed on the audio thread, like the psychoacoustic bass) */
+    jeq_t *jeq;
+    unsigned cJeq[JEQ_FIELDS];
+    int jeqFailed;
 } jadoo_t;
 
 static float bits_to_float(unsigned int b)
@@ -663,6 +671,69 @@ static void psy_apply(jadoo_t *e, float *tmp, size_t n)
     }
     else if (e->psy != NULL)
         nldbass_process(e->psy, tmp, tmp, (unsigned)n);
+}
+
+static void jeq_free(jadoo_t *e)
+{
+    jeq_destroy(e->jeq);
+    e->jeq = NULL;
+    e->jeqFailed = 0;
+}
+
+/* Brings the zero-latency equalizer in line with the request: the filters are designed here, once per change. */
+static void jeq_refresh(jadoo_t *e)
+{
+    const unsigned on = atomic_load_explicit(&e->jeqReq[0], memory_order_relaxed);
+    const int want = bits_to_float(on) != 0.0f && (e->channelCount == 1 || e->channelCount == 2);
+    if (!want)
+    {
+        if (e->jeq != NULL || e->jeqFailed)
+            jeq_free(e);
+        return;
+    }
+    unsigned now[JEQ_FIELDS];
+    float t[JEQ_FIELDS];
+    int changed = 0;
+    for (int i = 0; i < JEQ_FIELDS; i++)
+    {
+        now[i] = atomic_load_explicit(&e->jeqReq[i], memory_order_relaxed);
+        t[i] = bits_to_float(now[i]);
+        if (now[i] != e->cJeq[i])
+            changed = 1;
+    }
+    if (e->jeq == NULL)
+    {
+        if (e->jeqFailed && !changed)
+            return;
+        e->jeq = jeq_create(e->sampleRate);
+        if (e->jeq == NULL)
+        {
+            e->jeqFailed = 1;
+            for (int i = 0; i < JEQ_FIELDS; i++)
+                e->cJeq[i] = now[i];
+            return;
+        }
+        e->jeqFailed = 0;
+        changed = 1;
+    }
+    if (changed)
+    {
+        jeq_set_params(e->jeq, t);
+        for (int i = 0; i < JEQ_FIELDS; i++)
+            e->cJeq[i] = now[i];
+    }
+}
+
+static void jeq_apply(jadoo_t *e, float *tmp, size_t n)
+{
+    if (e->jeq != NULL)
+        jeq_process(e->jeq, tmp, (unsigned)n, (int)e->channelCount);
+}
+
+static void jeq_apply_output(jadoo_t *e, float *tmp, size_t n)
+{
+    if (e->jeq != NULL)
+        jeq_output(e->jeq, tmp, (unsigned)n, (int)e->channelCount);
 }
 
 static void refresh_params(jadoo_t *e)
@@ -1075,6 +1146,14 @@ static void reset_params(jadoo_t *e)
     }
     atomic_store_explicit(&e->psySplit, 0, memory_order_relaxed);
     psy_free(e);
+    {
+        float d[JEQ_FIELDS] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.1f, 60.0f, 0.0f };
+        for (int i = 8; i < JEQ_FIELDS; i++)
+            d[i] = 0.0f;
+        for (int i = 0; i < JEQ_FIELDS; i++)
+            atomic_store_explicit(&e->jeqReq[i], float_to_bits(d[i]), memory_order_relaxed);
+    }
+    jeq_free(e);
     atomic_store_explicit(&e->bypass, 0, memory_order_relaxed);
     atomic_store_explicit(&e->limThrBits, float_to_bits(JADOO_LIM_DEFAULT_THRESHOLD_DB), memory_order_relaxed);
     for (int c = 0; c < JADOO_EQ_CH; c++)
@@ -1264,7 +1343,10 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
     {
         stft_clear(e); /* restart clean when the path changes */
         if (byp)
+        {
             psy_free(e);
+            jeq_free(e);
+        }
     }
     e->lastMode = mode;
     if (!byp)
@@ -1272,6 +1354,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
         if (!psyOnly)
             refresh_params(e);
         psy_refresh(e);
+        jeq_refresh(e);
     }
     e->processCalls++;
 
@@ -1295,7 +1378,11 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                     n = maxFrames;
                 load_chunk(e, in->raw, tmp, first, n);
                 if (psyOnly)
+                {
                     psy_apply(e, tmp, n);
+                    jeq_apply(e, tmp, n);
+                    jeq_apply_output(e, tmp, n);
+                }
                 store_chunk(e, out->raw, tmp, first, n, acc);
             }
         }
@@ -1310,6 +1397,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                     n = maxFrames;
                 load_chunk(e, in->raw, tmp, first, n);
                 psy_apply(e, tmp, n);
+                jeq_apply(e, tmp, n);
                 feed_core(e, tmp, n);
             }
             /* pass 2: what is ready comes out, zeros in front for the rest */
@@ -1320,6 +1408,7 @@ static int32_t fx_process(effect_handle_t self, audio_buffer_t *in, audio_buffer
                 if (n > maxFrames)
                     n = maxFrames;
                 drain_core(e, tmp, first, n, fill);
+                jeq_apply_output(e, tmp, n);
                 store_chunk(e, out->raw, tmp, first, n, acc);
             }
         }
@@ -1381,6 +1470,7 @@ static int32_t do_set_config(jadoo_t *e, const effect_config_t *cfg)
     e->format = in->format;
     e->accessMode = out->accessMode;
     psy_free(e);
+    jeq_free(e);
     int st = stft_configure(e);
     if (st != 0)
         return st;
@@ -1549,6 +1639,19 @@ static int32_t do_set_param(jadoo_t *e, uint32_t cmdSize, const effect_param_t *
         LOGI("psy right params: e=%p split %.0f amount %.3f", (void *)e, v[0], v[4]);
         return 0;
     }
+    case JADOO_PARAM_JEQ:
+    {
+        float v[JEQ_FIELDS];
+        if (p->vsize != sizeof v)
+            return -EINVAL;
+        memcpy(v, val, sizeof v);
+        for (int i = 0; i < JEQ_FIELDS; i++)
+            if (v[i] != v[i])
+                return -EINVAL;
+        for (int i = 0; i < JEQ_FIELDS; i++)
+            atomic_store_explicit(&e->jeqReq[i], float_to_bits(v[i]), memory_order_relaxed);
+        return 0;
+    }
     case JADOO_PARAM_BYPASS:
     {
         int32_t b;
@@ -1664,6 +1767,7 @@ static int32_t fx_command(effect_handle_t self, uint32_t cmdCode, uint32_t cmdSi
 
     case EFFECT_CMD_RESET:
         psy_free(e);
+        jeq_free(e);
         stft_clear(e);
         reply_status(replySize, pReplyData, 0);
         return 0;
@@ -1771,6 +1875,7 @@ static int32_t lib_release(effect_handle_t handle)
         return -EINVAL;
     LOGI("release: e=%p, live now %d", handle, atomic_fetch_sub(&g_live, 1) - 1);
     psy_free((jadoo_t *)handle);
+    jeq_free((jadoo_t *)handle);
     stft_free((jadoo_t *)handle);
     free(handle);
     return 0;

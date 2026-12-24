@@ -163,6 +163,7 @@ import com.jadoo.amp.settings.SavedEqPreset
 import com.jadoo.amp.ui.components.AppearanceSection
 import com.jadoo.amp.ui.components.EngineModeSection
 import com.jadoo.amp.ui.components.PsychoBassRow
+import com.jadoo.amp.ui.components.ZeroEqRow
 import com.jadoo.amp.ui.components.LanguageSection
 import com.jadoo.amp.ui.components.Entrance
 import com.jadoo.amp.ui.components.FeatureGroup
@@ -573,6 +574,7 @@ fun DashboardScreen(
     var showSurroundPicker by remember { mutableStateOf(false) }
     var showParametricEq by remember { mutableStateOf(false) }
     var showPsychoBass by remember { mutableStateOf(false) }
+    var showZeroEq by remember { mutableStateOf(false) }
     val manualControlsEnabled = masterEnabled
     // Derive initial EQ-enabled state from the restored band gains so that after
     // orientation change or process death the toggle correctly reflects what the
@@ -1284,6 +1286,14 @@ fun DashboardScreen(
                     }
                 }
             }
+
+            // EXPERIMENTAL (not in the original JadOO DSP): zero-latency equalizer, on every output, directly below the Bass enhancer
+            Column {
+                GroupHeader(stringResource(R.string.zeq_group))
+                FeatureGroup {
+                    ZeroEqRow(masterEnabled = masterEnabled, onAdjust = { showZeroEq = true })
+                }
+            }
     }
     }
     }
@@ -1388,6 +1398,20 @@ fun DashboardScreen(
                     state = liveChainState,
                     onNavigateBack = { showLiveChain = false }
                 )
+            }
+        }
+    }
+
+    if (showZeroEq) {
+        Dialog(
+            onDismissRequest = { showZeroEq = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
+            JadooScreenSurface(
+                modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                ZeroEqScreen(onNavigateBack = { showZeroEq = false })
             }
         }
     }
